@@ -1,15 +1,18 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright the Vortex contributors
 
+use std::cell::OnceCell;
 use std::sync::Arc;
 
 use arrow_schema::DataType;
 use arrow_schema::Field;
+use arrow_schema::Fields;
 use arrow_schema::Schema;
 use datafusion_common::Result as DFResult;
 use datafusion_common::exec_datafusion_err;
 use vortex::dtype::DType;
 use vortex_arrow::ArrowSession;
+use vortex_utils::aliases::hash_map::HashMap;
 
 /// Calculate the physical Arrow schema for a Vortex file given its DType and the expected logical schema.
 ///
@@ -33,21 +36,14 @@ pub fn calculate_physical_schema(
         ));
     };
 
-    let reference_fields = reference_logical_schema.fields();
+    let reference_fields = ReferenceFields::new(reference_logical_schema.fields());
     let fields: Vec<Field> = struct_dtype
         .names()
         .iter()
         .zip(struct_dtype.fields())
         .enumerate()
-        .map(|(idx, (name, field_dtype))| {
-            // Files usually share the table's column order, so try the field at the same position
-            // before searching by name, which would make wide schemas quadratic.
-            let logical_field = reference_fields
-                .get(idx)
-                .filter(|field| field.name() == name.as_ref())
-                .map(|field| field.as_ref())
-                .or_else(|| reference_logical_schema.field_with_name(name.as_ref()).ok());
-            match logical_field {
+        .map(
+            |(idx, (name, field_dtype))| match reference_fields.get(idx, name.as_ref()) {
                 Some(logical_field) => {
                     let arrow_type = calculate_physical_field_type(
                         &field_dtype,
@@ -62,8 +58,8 @@ pub fn calculate_physical_schema(
                 None => arrow_session
                     .to_arrow_field(name.as_ref(), &field_dtype)
                     .map_err(|e| exec_datafusion_err!("Failed to convert dtype to arrow: {e}")),
-            }
-        })
+            },
+        )
         .collect::<DFResult<Vec<_>>>()?;
 
     Ok(Schema::new_with_metadata(
@@ -106,12 +102,14 @@ fn calculate_physical_field_type(
                 inner = ext.storage_dtype();
             }
             if let DType::Struct(struct_dtype, _) = inner {
+                let logical_fields = ReferenceFields::new(logical_fields);
                 let physical_fields: Vec<Field> = struct_dtype
                     .names()
                     .iter()
                     .zip(struct_dtype.fields())
-                    .map(|(name, field_dtype)| {
-                        match logical_fields.iter().find(|f| f.name() == name.as_ref()) {
+                    .enumerate()
+                    .map(|(idx, (name, field_dtype))| {
+                        match logical_fields.get(idx, name.as_ref()) {
                             Some(logical_field) => {
                                 let arrow_type = calculate_physical_field_type(
                                     &field_dtype,
@@ -273,6 +271,44 @@ fn calculate_physical_field_type(
     })
 }
 
+/// Reference fields looked up by name in constant time.
+///
+/// Files usually share the reference column order, so the field at the same position is tried
+/// first. The name index is built on the first miss, because searching the fields for every column
+/// makes wide structs quadratic. A duplicate name resolves to the field at the same position, or
+/// else to the first field with that name.
+struct ReferenceFields<'a> {
+    fields: &'a Fields,
+    by_name: OnceCell<HashMap<&'a str, &'a Field>>,
+}
+
+impl<'a> ReferenceFields<'a> {
+    fn new(fields: &'a Fields) -> Self {
+        Self {
+            fields,
+            by_name: OnceCell::new(),
+        }
+    }
+
+    fn get(&self, idx: usize, name: &str) -> Option<&'a Field> {
+        if let Some(field) = self.fields.get(idx).filter(|field| field.name() == name) {
+            return Some(field.as_ref());
+        }
+        self.by_name
+            .get_or_init(|| {
+                let mut by_name = HashMap::with_capacity(self.fields.len());
+                for field in self.fields.iter() {
+                    by_name
+                        .entry(field.name().as_str())
+                        .or_insert(field.as_ref());
+                }
+                by_name
+            })
+            .get(name)
+            .copied()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::sync::Arc;
@@ -283,6 +319,63 @@ mod tests {
     use vortex::dtype::StructFields;
 
     use super::*;
+
+    #[test]
+    fn test_nested_struct_fields_found_by_name_when_positions_differ() -> DFResult<()> {
+        let session = ArrowSession::default();
+        let width = 1_000;
+        let logical_children: Fields = (0..width)
+            .map(|i| Field::new(format!("key.{i}"), DataType::LargeUtf8, true))
+            .collect();
+        let logical_schema = Schema::new(vec![Field::new(
+            "attributes",
+            DataType::Struct(logical_children),
+            true,
+        )]);
+
+        let mut file_children: Vec<(String, DType)> = (0..width)
+            .rev()
+            .step_by(2)
+            .map(|i| (format!("key.{i}"), DType::Utf8(Nullability::Nullable)))
+            .collect();
+        file_children.push((
+            "only.in.file".to_string(),
+            DType::Utf8(Nullability::Nullable),
+        ));
+        let dtype = DType::Struct(
+            StructFields::from_iter([(
+                "attributes",
+                DType::Struct(
+                    StructFields::from_iter(
+                        file_children.iter().map(|(n, d)| (n.as_str(), d.clone())),
+                    ),
+                    Nullability::Nullable,
+                ),
+            )]),
+            Nullability::NonNullable,
+        );
+
+        let physical_schema = calculate_physical_schema(&dtype, &logical_schema, &session)?;
+
+        let DataType::Struct(physical_children) = physical_schema.field(0).data_type() else {
+            panic!("attributes must stay a struct");
+        };
+        let (only_in_file, matched) = physical_children
+            .split_last()
+            .expect("attributes has fields");
+        assert_eq!(matched.len(), file_children.len() - 1);
+        for (field, (name, _)) in matched.iter().zip(&file_children) {
+            assert_eq!(field.name(), name);
+            assert_eq!(field.data_type(), &DataType::LargeUtf8);
+        }
+        assert_eq!(
+            only_in_file.as_ref(),
+            &session
+                .to_arrow_field("only.in.file", &DType::Utf8(Nullability::Nullable))
+                .map_err(|e| exec_datafusion_err!("{e}"))?
+        );
+        Ok(())
+    }
 
     #[test]
     fn test_dict_conversion() {
