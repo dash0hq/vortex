@@ -95,6 +95,9 @@
   "vortex-compute": {
     "lane_kernels": 7
   },
+  "vortex-datafusion": {
+    "nested_schema": 2
+  },
   "vortex-datetime-parts": {
     "split_temporal": 6
   },
