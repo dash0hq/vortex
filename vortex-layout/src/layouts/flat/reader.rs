@@ -83,6 +83,8 @@ impl FlatReader {
                 // Parse the flatbuffer from the segment itself.
                 SerializedArray::try_from(segment)?
             };
+            vortex_buffer::ownership_probe::work("flat_root_decodes", 1);
+            vortex_buffer::ownership_probe::work("flat_root_rows", row_count as u64);
             parts
                 .decode(&dtype, row_count, &ctx, &session)
                 .map_err(Arc::new)
