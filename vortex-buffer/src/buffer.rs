@@ -25,6 +25,7 @@ use crate::BufferBacking;
 use crate::BufferMut;
 use crate::ByteBuffer;
 use crate::debug::TruncatedDebug;
+use crate::ownership_probe::CountedArc;
 use crate::trusted_len::TrustedLen;
 
 /// An immutable buffer of items of `T`.
@@ -60,7 +61,7 @@ pub struct Buffer<T> {
     /// The minimum alignment promised for `ptr` and preserved by aligned slices.
     pub(crate) alignment: Alignment,
     /// Shared ownership of the storage containing `ptr`, if any; `Buffer::empty` has no backing.
-    pub(crate) backing: Option<Arc<BufferBacking>>,
+    pub(crate) backing: Option<CountedArc<BufferBacking>>,
 }
 
 // SAFETY: Buffer is an immutable view over backing memory. Its pointer remains valid while the
@@ -123,7 +124,7 @@ impl<T> Buffer<T> {
             ptr,
             length,
             alignment,
-            backing: Some(Arc::new(BufferBacking::Owned(allocation))),
+            backing: Some(CountedArc::created(Arc::new(BufferBacking::Owned(allocation)), "buffer")),
         }
     }
 
@@ -138,7 +139,7 @@ impl<T> Buffer<T> {
             ptr,
             length,
             alignment,
-            backing: Some(Arc::new(BufferBacking::Bytes(bytes))),
+            backing: Some(CountedArc::created(Arc::new(BufferBacking::Bytes(bytes)), "buffer")),
         }
     }
 
@@ -157,7 +158,7 @@ impl<T> Buffer<T> {
             ptr,
             length,
             alignment,
-            backing: Some(Arc::new(BufferBacking::Arrow(arrow))),
+            backing: Some(CountedArc::created(Arc::new(BufferBacking::Arrow(arrow)), "buffer")),
         }
     }
 
@@ -547,7 +548,7 @@ impl<T> Buffer<T> {
             let length = self.length * size_of::<T>();
             if offset == 0 && length == bytes.len() && Arc::strong_count(backing) == 1 {
                 return match self.backing {
-                    Some(backing) => match Arc::try_unwrap(backing) {
+                    Some(backing) => match backing.try_unwrap() {
                         Ok(BufferBacking::Bytes(bytes)) => bytes,
                         _ => unreachable!(),
                     },
@@ -595,7 +596,7 @@ impl<T> Buffer<T> {
                 backing: Some(backing),
             });
         }
-        match Arc::try_unwrap(backing) {
+        match backing.try_unwrap() {
             Ok(BufferBacking::Owned(allocation)) => {
                 let offset = ptr.addr().get() - allocation.ptr().addr().get();
                 let capacity = if allocation.size() == 0 {
@@ -790,9 +791,9 @@ where
                     .vortex_expect("a Vec always has a non-null pointer"),
                 length,
                 alignment,
-                backing: Some(Arc::new(BufferBacking::External {
+                backing: Some(CountedArc::created(Arc::new(BufferBacking::External {
                     _owner: Box::new(value),
-                })),
+                }), "buffer")),
             }
         } else {
             Self::from_allocation(Allocation::from_vec(value), 0, length, alignment)
@@ -836,7 +837,7 @@ impl Buf for ByteBuffer {
 struct BufferBytesOwner {
     ptr: NonNull<u8>,
     length: usize,
-    backing: Arc<BufferBacking>,
+    backing: CountedArc<BufferBacking>,
 }
 
 // SAFETY: the owner exposes immutable initialized bytes and keeps their backing live.
@@ -1156,7 +1157,7 @@ mod test {
 
         let buffer = ByteBuffer::from(bytes);
         assert!(matches!(
-            buffer.backing.as_deref(),
+            buffer.backing.as_ref().map(|b| b.as_ref()),
             Some(BufferBacking::Bytes(_))
         ));
         let bytes = buffer.into_bytes();

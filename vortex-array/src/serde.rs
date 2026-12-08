@@ -13,6 +13,7 @@ use flatbuffers::WIPOffset;
 use flatbuffers::root;
 use vortex_buffer::Alignment;
 use vortex_buffer::ByteBuffer;
+use vortex_buffer::ownership_probe::{self, CountedArc};
 use vortex_error::VortexError;
 use vortex_error::VortexExpect;
 use vortex_error::VortexResult;
@@ -338,7 +339,7 @@ pub struct SerializedArray {
     flatbuffer: FlatBuffer,
     // The location of the current fb::ArrayNode
     flatbuffer_loc: usize,
-    buffers: Arc<[BufferHandle]>,
+    buffers: CountedArc<[BufferHandle]>,
 }
 
 impl Debug for SerializedArray {
@@ -368,12 +369,14 @@ impl SerializedArray {
         let encoding_id = ctx
             .resolve(encoding_idx)
             .ok_or_else(|| vortex_err!("Unknown encoding index: {}", encoding_idx))?;
+        ownership_probe::work(encoding_id.as_str(), 1);
         let Some(plugin) = session.arrays().registry().get(&encoding_id) else {
             if session.allows_unknown() {
                 return self.decode_foreign(encoding_id, dtype, len, ctx);
             }
             vortex_bail!("Unknown encoding: {}", encoding_id);
         };
+        let plugin = CountedArc::retained(plugin, "plugin");
 
         let children = SerializedArrayChildren {
             ser: self,
@@ -421,6 +424,7 @@ impl SerializedArray {
 
         // Populate statistics from the serialized array.
         if let Some(stats) = self.flatbuffer().stats() {
+            ownership_probe::work("stats_restored", 1);
             let mut stats = StatsSet::from_flatbuffer(&stats, dtype, session)?;
             // Arrays with 0 or 1 elements are always (strict) sorted. Older writers could store
             // a sortedness hint that says otherwise, so the intrinsic fact takes precedence.
@@ -545,6 +549,7 @@ impl SerializedArray {
             .enumerate()
             .all(|(i, idx)| idx as usize == start + i);
         if contiguous {
+            ownership_probe::work("borrowed_buffer_list", 1);
             self.buffers.get(start..start + count).map_or_else(
                 || {
                     vortex_bail!(
@@ -557,6 +562,7 @@ impl SerializedArray {
                 |slice| Ok(Cow::Borrowed(slice)),
             )
         } else {
+            ownership_probe::work("cloned_buffer_list", 1);
             (0..count)
                 .map(|idx| self.buffer(idx))
                 .collect::<VortexResult<Vec<_>>>()
@@ -603,7 +609,7 @@ impl SerializedArray {
         Ok(SerializedArray {
             flatbuffer,
             flatbuffer_loc,
-            buffers: buffers.into(),
+            buffers: CountedArc::created(buffers.into(), "buffer_list"),
         })
     }
 
@@ -620,7 +626,7 @@ impl SerializedArray {
         Ok(SerializedArray {
             flatbuffer,
             flatbuffer_loc,
-            buffers: Arc::new([]),
+            buffers: CountedArc::created(Arc::new([]), "buffer_list"),
         })
     }
 
@@ -720,7 +726,7 @@ impl SerializedArray {
         Ok(SerializedArray {
             flatbuffer: fb_buffer,
             flatbuffer_loc,
-            buffers,
+            buffers: CountedArc::created(buffers, "buffer_list"),
         })
     }
 }

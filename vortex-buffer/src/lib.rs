@@ -69,6 +69,7 @@ pub mod filter;
 mod macros;
 #[cfg(feature = "memmap2")]
 mod memmap2;
+pub mod ownership_probe;
 #[cfg(feature = "serde")]
 mod serde;
 mod string;
