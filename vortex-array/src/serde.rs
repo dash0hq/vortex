@@ -365,6 +365,65 @@ impl SerializedArray {
         ctx: &ReadContext,
         session: &VortexSession,
     ) -> VortexResult<ArrayRef> {
+        self.view().decode(dtype, len, ctx, session)
+    }
+
+    /// Returns the array encoding.
+    pub fn encoding_id(&self) -> u16 {
+        self.view().encoding_id()
+    }
+
+    /// Returns the array metadata bytes.
+    pub fn metadata(&self) -> &[u8] {
+        self.view().metadata()
+    }
+
+    /// Returns the number of children.
+    pub fn nchildren(&self) -> usize {
+        self.view().nchildren()
+    }
+
+    /// Returns the nth child of the array.
+    pub fn child(&self, idx: usize) -> SerializedArray {
+        self.with_root(self.view().child(idx).flatbuffer())
+    }
+
+    /// Returns the number of buffers.
+    pub fn nbuffers(&self) -> usize {
+        self.view().nbuffers()
+    }
+
+    /// Returns the nth buffer of the current array.
+    pub fn buffer(&self, idx: usize) -> VortexResult<BufferHandle> {
+        self.view().buffer(idx)
+    }
+
+    fn view(&self) -> SerializedArrayView<'_> {
+        SerializedArrayView {
+            flatbuffer: self.flatbuffer(),
+            buffers: &self.buffers,
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct SerializedArrayView<'a> {
+    flatbuffer: fba::ArrayNode<'a>,
+    buffers: &'a [BufferHandle],
+}
+
+impl<'a> SerializedArrayView<'a> {
+    fn flatbuffer(&self) -> fba::ArrayNode<'a> {
+        self.flatbuffer
+    }
+
+    fn decode(
+        &self,
+        dtype: &DType,
+        len: usize,
+        ctx: &ReadContext,
+        session: &VortexSession,
+    ) -> VortexResult<ArrayRef> {
         let encoding_idx = self.flatbuffer().encoding();
         let encoding_id = ctx
             .resolve(encoding_idx)
@@ -379,7 +438,7 @@ impl SerializedArray {
         let plugin = CountedArc::retained(plugin, "plugin");
 
         let children = SerializedArrayChildren {
-            ser: self,
+            ser: *self,
             ctx,
             session,
         };
@@ -469,28 +528,24 @@ impl SerializedArray {
         )
     }
 
-    /// Returns the array encoding.
-    pub fn encoding_id(&self) -> u16 {
+    fn encoding_id(&self) -> u16 {
         self.flatbuffer().encoding()
     }
 
-    /// Returns the array metadata bytes.
-    pub fn metadata(&self) -> &[u8] {
+    fn metadata(&self) -> &'a [u8] {
         self.flatbuffer()
             .metadata()
             .map(|metadata| metadata.bytes())
             .unwrap_or(&[])
     }
 
-    /// Returns the number of children.
-    pub fn nchildren(&self) -> usize {
+    fn nchildren(&self) -> usize {
         self.flatbuffer()
             .children()
             .map_or(0, |children| children.len())
     }
 
-    /// Returns the nth child of the array.
-    pub fn child(&self, idx: usize) -> SerializedArray {
+    fn child(&self, idx: usize) -> Self {
         let children = self
             .flatbuffer()
             .children()
@@ -502,18 +557,19 @@ impl SerializedArray {
                 children.len()
             );
         }
-        self.with_root(children.get(idx))
+        Self {
+            flatbuffer: children.get(idx),
+            buffers: self.buffers,
+        }
     }
 
-    /// Returns the number of buffers.
-    pub fn nbuffers(&self) -> usize {
+    fn nbuffers(&self) -> usize {
         self.flatbuffer()
             .buffers()
             .map_or(0, |buffers| buffers.len())
     }
 
-    /// Returns the nth buffer of the current array.
-    pub fn buffer(&self, idx: usize) -> VortexResult<BufferHandle> {
+    fn buffer(&self, idx: usize) -> VortexResult<BufferHandle> {
         let buffer_idx = self
             .flatbuffer()
             .buffers()
@@ -569,7 +625,9 @@ impl SerializedArray {
                 .map(Cow::Owned)
         }
     }
+}
 
+impl SerializedArray {
     /// Returns the buffer lengths as stored in the flatbuffer metadata.
     ///
     /// This reads the buffer descriptors from the flatbuffer, which contain the
@@ -636,7 +694,6 @@ impl SerializedArray {
     }
 
     /// Returns a new [`SerializedArray`] with the given node as the root
-    // TODO(ngates): we may want a wrapper that avoids this clone.
     fn with_root(&self, root: fba::ArrayNode) -> Self {
         let mut this = self.clone();
         this.flatbuffer_loc = root._tab.loc();
@@ -732,7 +789,7 @@ impl SerializedArray {
 }
 
 struct SerializedArrayChildren<'a> {
-    ser: &'a SerializedArray,
+    ser: SerializedArrayView<'a>,
     ctx: &'a ReadContext,
     session: &'a VortexSession,
 }
