@@ -69,7 +69,7 @@ impl<T: ArrowNativeType> Buffer<T> {
 impl ByteBuffer {
     /// Converts the buffer zero-copy into a `arrow_buffer::Buffer`.
     pub fn into_arrow_buffer(self) -> arrow_buffer::Buffer {
-        if let Some(crate::BufferBacking::Arrow(arrow)) = self.backing.as_ref().map(|b| b.as_ref()) {
+        if let Some(crate::BufferBacking::Arrow(arrow)) = self.backing.as_deref() {
             let offset = self.ptr.addr().get() - arrow.as_ptr().addr();
             return arrow.slice_with_length(offset, self.length);
         }
