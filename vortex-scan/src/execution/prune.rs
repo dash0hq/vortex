@@ -171,7 +171,7 @@ pub struct PrunePlanner {
 impl PrunePlanner {
     /// The planner of `scan`'s filter's pruning plans over `rows`, continuing into `next`.
     pub fn new(scan: Arc<PreparedScan>, rows: Range<u64>, next: PruneNext) -> Self {
-        let plans: Vec<_> = scan
+        let mut plans: Vec<_> = scan
             .filter
             .iter()
             .flat_map(|filter| {
@@ -180,9 +180,12 @@ impl PrunePlanner {
                     .cloned()
             })
             .collect();
+        let pruned = !plans.is_empty();
+        // Probes run last, so they load only the index partitions of rows pruning kept.
+        plans.extend(scan.probes.iter().cloned());
         let len = usize::try_from(rows.end - rows.start).unwrap_or(usize::MAX);
         Self {
-            pruned: !plans.is_empty(),
+            pruned,
             pruning: ZonePruning::new(rows, Mask::new_true(len), plans),
             scan,
             next: Some(next),

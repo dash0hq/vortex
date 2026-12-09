@@ -80,6 +80,9 @@ pub struct PreparedScan {
     pub(crate) projection: PlanRef,
     /// The filter's conjuncts, their plans and their pruning plans.
     pub(crate) filter: Option<Arc<FilterPlans>>,
+    /// Plans that load the indexes the projection narrows its reads with, run with the pruning
+    /// plans so the projection compiles against loaded indexes. They prune nothing.
+    pub(crate) probes: Vec<PlanRef>,
     /// The global row index of the root row domain's first row.
     pub(crate) row_offset: u64,
     /// Whole values, such as dictionary values, shared by the chunks of this scan. Their plans
@@ -108,6 +111,12 @@ impl PreparedScan {
     /// The filter's plans, when the scan has a filter.
     pub fn filter(&self) -> Option<&FilterPlans> {
         self.filter.as_deref()
+    }
+
+    /// Whether a planner of the scan runs a [`PrunePlanner`] before its chunks: the scan has a
+    /// filter, or indexes to load before its projection compiles.
+    pub fn prunes(&self) -> bool {
+        self.filter.is_some() || !self.probes.is_empty()
     }
 
     /// The service a driver takes IO sessions from: every read a planner of the scan requests is

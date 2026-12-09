@@ -13,6 +13,8 @@ use roaring::RoaringBitmap;
 use vortex_array::ArrayRef;
 use vortex_array::ExecutionCtx;
 use vortex_array::dtype::DType;
+use vortex_array::dtype::StructFields;
+use vortex_buffer::BitBuffer;
 use vortex_buffer::BitBufferMut;
 use vortex_error::VortexResult;
 use vortex_expr::BoundExpression;
@@ -151,6 +153,31 @@ pub trait IndexVTable: 'static + Send + Sync + Debug {
         options: &Self::Options,
         ctx: &mut ExecutionCtx,
     ) -> VortexResult<RowLocator>;
+
+    /// Whether [`project`](Self::project) can answer for struct data of `dtype`, so a scan
+    /// loads this index before it reads the data. Defaults to `false`.
+    fn projects(&self, dtype: &DType, options: &Self::Options) -> bool {
+        let _ = (dtype, options);
+        false
+    }
+
+    /// The fields of `fields`, the data child's struct fields, that the rows `rows` selects may
+    /// hold a non-null value in, one bit per field, answered from one partition's decoded
+    /// `chunks`. A scan reads only those fields and fills the rest with nulls.
+    ///
+    /// `rows` has one bit per data row of the partition. `None` means "no claim" and is always
+    /// safe: the scan reads every field. Only called when [`projects`](Self::projects) is true.
+    fn project(
+        &self,
+        chunks: &[Arc<Self::Chunk>],
+        rows: &Mask,
+        fields: &StructFields,
+        options: &Self::Options,
+        ctx: &mut ExecutionCtx,
+    ) -> VortexResult<Option<BitBuffer>> {
+        let _ = (chunks, rows, fields, options, ctx);
+        Ok(None)
+    }
 }
 
 /// Shared handle to a registered index kind, erasing its [`IndexVTable`] types.

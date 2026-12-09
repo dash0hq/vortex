@@ -560,6 +560,7 @@ mod tests {
             locations,
             projection,
             filter: None,
+            probes: Vec::new(),
             row_offset: 0,
             values,
             chunk_rows: 1,

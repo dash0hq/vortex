@@ -187,7 +187,7 @@ fn compose(scan: &Arc<PreparedScan>, splits: &[u64], dynamic: bool) -> Box<dyn P
             Box::new(PartPlanner::new(scan, parts, first_row, kept))
         }
     };
-    if dynamic && scan.filter().is_some() {
+    if dynamic && scan.prunes() {
         Box::new(PrunePlanner::new(Arc::clone(scan), rows, Box::new(parts)))
     } else {
         parts(None)
@@ -270,7 +270,7 @@ impl Planner for PartPlanner {
                     Box::new(ChunkPlanner::new(scan, part, selection, kept))
                 }
             };
-            let planner: Box<dyn Planner> = if self.scan.filter().is_some() {
+            let planner: Box<dyn Planner> = if self.scan.prunes() {
                 Box::new(PrunePlanner::new(
                     Arc::clone(&self.scan),
                     part.clone(),

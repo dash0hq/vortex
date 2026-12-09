@@ -1259,11 +1259,15 @@ mod v2 {
                 Box::new(ChunkPlanner::new(scan, rows, selection, pruned))
             }
         };
-        let root = Box::new(PrunePlanner::new(
-            Arc::clone(scan),
-            rows.clone(),
-            Box::new(chunks),
-        ));
+        let root: Box<dyn Planner> = if scan.prunes() {
+            Box::new(PrunePlanner::new(
+                Arc::clone(scan),
+                rows.clone(),
+                Box::new(chunks),
+            ))
+        } else {
+            chunks(None)
+        };
         let io = scan.io();
         let mut run = Run::new();
         run.admit(
@@ -1544,6 +1548,252 @@ mod v2 {
         assert_eq!(scanned.rows, vec![ROWS[2].to_string()]);
         assert_eq!(scanned.kept, Some(rows_where(|row| row == 2)));
         Ok(())
+    }
+    mod projection {
+        use vortex_array::arrays::StructArray;
+        use vortex_array::arrays::VarBinViewArray;
+        use vortex_array::arrays::struct_::StructArrayExt;
+
+        use super::super::field_presence::FIELDS;
+        use super::super::field_presence::FieldPresenceIndex;
+        use super::super::field_presence::Projects;
+        use super::*;
+
+        /// Field `a` is set in every row, `b` in rows `0..4` and `c` only in row 9.
+        fn value(field: usize, row: usize) -> Option<String> {
+            let set = match field {
+                0 => true,
+                1 => row < 4,
+                _ => row == 9,
+            };
+            set.then(|| format!("{}{row}", FIELDS[field]))
+        }
+
+        fn column() -> VortexResult<ArrayRef> {
+            let fields = (0..FIELDS.len())
+                .map(|field| {
+                    let values = (0..ROWS.len()).map(|row| value(field, row));
+                    (
+                        FIELDS[field],
+                        VarBinViewArray::from_iter_nullable_str(values).into_array(),
+                    )
+                })
+                .collect::<Vec<_>>();
+            Ok(StructArray::from_fields(&fields)?.into_array())
+        }
+
+        fn session(projects: Projects) -> VortexSession {
+            let session = new_session();
+            session
+                .indexes()
+                .register(FieldPresenceIndex::new_ref(projects, None));
+            session
+        }
+
+        /// Writes the struct with each field in its own segments, the index partitioned every
+        /// `BLOCK_LEN` rows, declining partitions that hold row `decline`.
+        async fn write(
+            session: &VortexSession,
+            projects: Projects,
+            decline: Option<usize>,
+        ) -> VortexResult<(LayoutRef, Arc<TestSegments>)> {
+            let data = TableStrategy::new(
+                Arc::new(FlatLayoutStrategy::default()),
+                Arc::new(FlatLayoutStrategy::default()),
+            );
+            let config = partitioned(
+                IndexConfig::with_defaults(FieldPresenceIndex::new_ref(projects, decline)),
+                BLOCK_LEN as u64,
+            )?;
+            let strategy = IndexedStrategy::new(
+                data,
+                ChunkedLayoutStrategy::new(FlatLayoutStrategy::default()),
+                vec![config],
+            )
+            .with_data_block_len(BLOCK_LEN as u64);
+            let segments = Arc::new(TestSegments::default());
+            let (ptr, eof) = SequenceId::root().split();
+            let layout = strategy
+                .write_stream(
+                    ArrayContext::empty().into(),
+                    Arc::<TestSegments>::clone(&segments),
+                    column()?.to_array_stream().sequenced(ptr),
+                    eof,
+                    session,
+                )
+                .await?;
+            Ok((layout, segments))
+        }
+
+        /// The segments of each field of the indexed layout's data child.
+        fn field_segments(layout: &LayoutRef) -> VortexResult<Vec<Vec<SegmentId>>> {
+            let data = layout
+                .slot(0)?
+                .ok_or_else(|| vortex_err!("indexed layout has a data child"))?;
+            (0..FIELDS.len())
+                .map(|field| {
+                    // A struct layout keeps slot 0 for its validity.
+                    let child = data
+                        .slot(field + 1)?
+                        .ok_or_else(|| vortex_err!("table has field {field}"))?;
+                    segment_ids(&child)
+                })
+                .collect()
+        }
+
+        /// Scans `rows` of `layout`, keeping those `filter` selects, and returns each row's
+        /// fields and which fields had a segment read.
+        async fn read(
+            session: &VortexSession,
+            layout: &LayoutRef,
+            segments: Arc<TestSegments>,
+            rows: Range<u64>,
+            filter: Option<Expression>,
+        ) -> VortexResult<(Vec<Vec<Option<String>>>, Vec<bool>)> {
+            let counting = Arc::new(PolledSegments {
+                inner: segments,
+                polled: Arc::default(),
+            });
+            let filter = filter
+                .map(|filter| filter.bind(layout.dtype()))
+                .transpose()?;
+            let scan = Arc::new(
+                V2ScanBuilder::new(
+                    session.clone(),
+                    scan_file(Arc::clone(&counting) as _, layout)?,
+                )
+                .with_row_range(rows)
+                .with_some_filter(filter)
+                .prepare()?,
+            );
+            let (arrays, _) = run(&scan).await?;
+            let mut ctx = session.create_execution_ctx();
+            let mut values = Vec::new();
+            for array in arrays {
+                let array = array.execute::<StructArray>(&mut ctx)?;
+                for row in 0..array.len() {
+                    let mut fields = Vec::new();
+                    for field in 0..FIELDS.len() {
+                        let column = array.unmasked_field(field);
+                        fields.push(if column.is_valid(row, &mut ctx)? {
+                            let text = column.clone().execute::<VarBinViewArray>(&mut ctx)?;
+                            Some(
+                                String::from_utf8_lossy(text.bytes_at(row).as_slice()).into_owned(),
+                            )
+                        } else {
+                            None
+                        });
+                    }
+                    values.push(fields);
+                }
+            }
+            let requested = counting.polled.lock().clone();
+            let read = field_segments(layout)?
+                .iter()
+                .map(|ids| ids.iter().any(|id| requested.contains(id)))
+                .collect();
+            Ok((values, read))
+        }
+
+        /// Records a segment once its read is polled, so an announcement that only lets a
+        /// nearby read coalesce with it is not counted as a read.
+        struct PolledSegments {
+            inner: Arc<TestSegments>,
+            polled: Arc<Mutex<Vec<SegmentId>>>,
+        }
+
+        impl SegmentSource for PolledSegments {
+            fn request(&self, id: SegmentId) -> SegmentFuture {
+                let polled = Arc::clone(&self.polled);
+                let read = self.inner.request(id);
+                async move {
+                    polled.lock().push(id);
+                    read.await
+                }
+                .boxed()
+            }
+        }
+
+        fn expected(rows: impl IntoIterator<Item = usize>) -> Vec<Vec<Option<String>>> {
+            rows.into_iter()
+                .map(|row| (0..FIELDS.len()).map(|field| value(field, row)).collect())
+                .collect()
+        }
+
+        /// A kind that tells which fields the rows hold reads only those, with or without a
+        /// filter, and the fields it skips come back null.
+        #[rstest]
+        #[case::all_rows(0..12, None, vec![true, true, true])]
+        #[case::sparse_rows(4..8, None, vec![true, false, false])]
+        #[case::filtered(0..12, Some(5), vec![true, false, false])]
+        #[case::filtered_to_c(0..12, Some(9), vec![true, false, true])]
+        #[tokio::test]
+        async fn narrows_to_the_fields_the_rows_hold(
+            #[case] rows: Range<u64>,
+            #[case] only: Option<usize>,
+            #[case] reads: Vec<bool>,
+        ) -> VortexResult<()> {
+            let session = session(Projects::Narrow);
+            let (layout, segments) = write(&session, Projects::Narrow, None).await?;
+            let filter = only.map(|row| eq(col(FIELDS[0]), lit(format!("a{row}"))));
+            let (values, fields_read) =
+                read(&session, &layout, segments, rows.clone(), filter).await?;
+            let selected = (usize::try_from(rows.start)?..usize::try_from(rows.end)?)
+                .filter(|row| only.is_none_or(|only| only == *row));
+            assert_eq!(values, expected(selected));
+            assert_eq!(fields_read, reads);
+            Ok(())
+        }
+
+        /// A kind without a projection, one answering "no claim", a declined partition and a kind
+        /// the session does not know all read every field.
+        #[rstest]
+        #[case::default(Projects::Default, None, false)]
+        #[case::no_claim(Projects::NoClaim, None, false)]
+        #[case::declined(Projects::Narrow, Some(5), false)]
+        #[case::unknown_kind(Projects::Narrow, None, true)]
+        #[tokio::test]
+        async fn reads_every_field_without_a_claim(
+            #[case] projects: Projects,
+            #[case] decline: Option<usize>,
+            #[case] unknown: bool,
+        ) -> VortexResult<()> {
+            let session = session(projects);
+            let (layout, segments) = write(&session, projects, decline).await?;
+            let layout = if unknown {
+                let mut spec = layout.as_::<Indexed>().indexes()[0].clone();
+                spec.vtable = None;
+                let data = layout
+                    .slot(0)?
+                    .ok_or_else(|| vortex_err!("indexed layout has a data child"))?;
+                let index = layout
+                    .slot(1)?
+                    .ok_or_else(|| vortex_err!("an index was configured"))?;
+                IndexedLayout::try_new(data, vec![index], vec![spec])?.into_layout()
+            } else {
+                layout
+            };
+            let (values, fields_read) = read(&session, &layout, segments, 4..8, None).await?;
+            assert_eq!(values, expected(4..8));
+            assert_eq!(fields_read, vec![true, true, true]);
+            Ok(())
+        }
+
+        /// A partition that declined reads every field for its rows, while a built one still
+        /// narrows its own.
+        #[tokio::test]
+        async fn declined_partition_reads_every_field_for_its_rows() -> VortexResult<()> {
+            let session = session(Projects::Narrow);
+            let (layout, segments) = write(&session, Projects::Narrow, Some(9)).await?;
+            let (values, fields_read) =
+                read(&session, &layout, Arc::clone(&segments), 8..12, None).await?;
+            assert_eq!(values, expected(8..12));
+            assert_eq!(fields_read, vec![true, true, true]);
+            let (values, fields_read) = read(&session, &layout, segments, 4..8, None).await?;
+            assert_eq!(values, expected(4..8));
+            assert_eq!(fields_read, vec![true, false, false]);
+            Ok(())
+        }
     }
 }
 
@@ -2129,6 +2379,216 @@ mod fixed_superset {
 
         fn buffered_bytes(&self) -> u64 {
             0
+        }
+    }
+}
+
+/// A test-only index of which struct fields each row holds a value in, standing in for a
+/// key-presence index: one `u64` per data row, bit `i` set when field `i` is non-null.
+mod field_presence {
+    use std::sync::Arc;
+
+    use vortex_array::ArrayRef;
+    use vortex_array::ExecutionCtx;
+    use vortex_array::IntoArray;
+    use vortex_array::arrays::PrimitiveArray;
+    use vortex_array::arrays::StructArray;
+    use vortex_array::arrays::VarBinViewArray;
+    use vortex_array::arrays::struct_::StructArrayExt;
+    use vortex_array::dtype::DType;
+    use vortex_array::dtype::Nullability;
+    use vortex_array::dtype::PType;
+    use vortex_array::dtype::StructFields;
+    use vortex_buffer::BitBuffer;
+    use vortex_error::VortexResult;
+    use vortex_expr::BoundExpression;
+    use vortex_mask::Mask;
+    use vortex_session::VortexSession;
+
+    use crate::layouts::indexed::IndexBuilder;
+    use crate::layouts::indexed::IndexId;
+    use crate::layouts::indexed::IndexQueryPlan;
+    use crate::layouts::indexed::IndexVTable;
+    use crate::layouts::indexed::IndexVTableRef;
+    use crate::layouts::indexed::RowLocator;
+
+    pub const FIELDS: [&str; 3] = ["a", "b", "c"];
+
+    /// How the kind answers [`IndexVTable::project`].
+    #[derive(Debug, Clone, Copy)]
+    pub enum Projects {
+        /// Keeps the trait's default: no projection.
+        Default,
+        /// Projects, but answers "no claim".
+        NoClaim,
+        /// Answers with the fields the selected rows hold.
+        Narrow,
+    }
+
+    #[derive(Debug)]
+    pub struct FieldPresenceIndex {
+        projects: Projects,
+        /// Write-side only: decline any partition holding row `decline`'s value of field `a`.
+        decline: Option<usize>,
+    }
+
+    impl FieldPresenceIndex {
+        pub fn new_ref(projects: Projects, decline: Option<usize>) -> IndexVTableRef {
+            IndexVTableRef::new(Self { projects, decline })
+        }
+    }
+
+    impl IndexVTable for FieldPresenceIndex {
+        type Options = ();
+        type Builder = Builder;
+        type Query = ();
+        type Chunk = Vec<u64>;
+
+        fn id(&self) -> IndexId {
+            IndexId::from("test.idx.field_presence")
+        }
+
+        fn serialize_options(&self, _options: &()) -> Vec<u8> {
+            vec![]
+        }
+
+        fn deserialize_options(&self, _options: &[u8]) -> VortexResult<()> {
+            Ok(())
+        }
+
+        fn index_dtype(&self, dtype: &DType, _options: &()) -> Option<DType> {
+            dtype
+                .is_struct()
+                .then_some(DType::Primitive(PType::U64, Nullability::NonNullable))
+        }
+
+        fn builder(
+            &self,
+            _dtype: &DType,
+            _options: &(),
+            _data_block_len: Option<u64>,
+            _session: &VortexSession,
+        ) -> VortexResult<Builder> {
+            Ok(Builder {
+                rows: Vec::new(),
+                decline: self.decline,
+                declined: false,
+            })
+        }
+
+        fn plan(
+            &self,
+            _expr: &BoundExpression,
+            _dtype: &DType,
+            _index_dtype: &DType,
+            _options: &(),
+        ) -> VortexResult<Option<IndexQueryPlan<()>>> {
+            Ok(None)
+        }
+
+        fn encode(
+            &self,
+            chunk: &Vec<u64>,
+            _options: &(),
+            _ctx: &mut ExecutionCtx,
+        ) -> VortexResult<ArrayRef> {
+            Ok(PrimitiveArray::from_iter(chunk.iter().copied()).into_array())
+        }
+
+        fn decode(
+            &self,
+            chunk: ArrayRef,
+            _options: &(),
+            ctx: &mut ExecutionCtx,
+        ) -> VortexResult<Vec<u64>> {
+            Ok(chunk
+                .execute::<PrimitiveArray>(ctx)?
+                .as_slice::<u64>()
+                .to_vec())
+        }
+
+        fn resolve(
+            &self,
+            _query: &(),
+            _chunks: &[Arc<Vec<u64>>],
+            _data_row_count: u64,
+            _options: &(),
+            _ctx: &mut ExecutionCtx,
+        ) -> VortexResult<RowLocator> {
+            Ok(RowLocator::empty_rows())
+        }
+
+        fn projects(&self, _dtype: &DType, _options: &()) -> bool {
+            !matches!(self.projects, Projects::Default)
+        }
+
+        fn project(
+            &self,
+            chunks: &[Arc<Vec<u64>>],
+            rows: &Mask,
+            fields: &StructFields,
+            _options: &(),
+            _ctx: &mut ExecutionCtx,
+        ) -> VortexResult<Option<BitBuffer>> {
+            if !matches!(self.projects, Projects::Narrow) {
+                return Ok(None);
+            }
+            let held = chunks
+                .iter()
+                .flat_map(|chunk| chunk.iter())
+                .enumerate()
+                .filter(|(row, _)| rows.value(*row))
+                .fold(0, |held, (_, bits)| held | bits);
+            Ok(Some(BitBuffer::from_iter(
+                (0..fields.nfields()).map(|field| held & (1 << field) != 0),
+            )))
+        }
+    }
+
+    pub struct Builder {
+        rows: Vec<u64>,
+        decline: Option<usize>,
+        declined: bool,
+    }
+
+    impl IndexBuilder for Builder {
+        type Options = ();
+        type Chunk = Vec<u64>;
+
+        fn push(
+            &mut self,
+            chunk: &ArrayRef,
+            _row_offset: u64,
+            ctx: &mut ExecutionCtx,
+        ) -> VortexResult<()> {
+            let chunk = chunk.clone().execute::<StructArray>(ctx)?;
+            let first = chunk
+                .unmasked_field(0)
+                .clone()
+                .execute::<VarBinViewArray>(ctx)?;
+            for row in 0..chunk.len() {
+                if let Some(decline) = self.decline
+                    && first.bytes_at(row).as_slice() == format!("a{decline}").as_bytes()
+                {
+                    self.declined = true;
+                }
+                let mut bits = 0;
+                for field in 0..FIELDS.len() {
+                    if chunk.unmasked_field(field).is_valid(row, ctx)? {
+                        bits |= 1 << field;
+                    }
+                }
+                self.rows.push(bits);
+            }
+            Ok(())
+        }
+
+        fn finish(self) -> VortexResult<Option<(Vec<Vec<u64>>, ())>> {
+            Ok((!self.declined).then(|| (vec![self.rows], ())))
+        }
+
+        fn buffered_bytes(&self) -> u64 {
+            self.rows.len() as u64 * 8
         }
     }
 }

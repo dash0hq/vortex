@@ -227,7 +227,7 @@ fn compose(scan: &Arc<PreparedScan>, rows: Range<u64>) -> Box<dyn Planner> {
             Box::new(ChunkPlanner::new(scan, rows, selection, kept))
         }
     };
-    if scan.filter().is_some() {
+    if scan.prunes() {
         Box::new(PrunePlanner::new(Arc::clone(scan), rows, Box::new(chunks)))
     } else {
         chunks(None)

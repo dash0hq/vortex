@@ -7,6 +7,7 @@ mod refute;
 
 use std::borrow::Cow;
 use std::collections::BTreeMap;
+use std::collections::BTreeSet;
 use std::fmt;
 use std::ops::Range;
 use std::sync::Arc;
@@ -20,14 +21,27 @@ use vortex_array::EmptyMetadata;
 use vortex_array::IntoArray;
 use vortex_array::arrays::BoolArray;
 use vortex_array::dtype::DType;
+use vortex_array::dtype::Nullability;
+use vortex_array::dtype::StructFields;
+use vortex_array::scalar::Scalar;
 use vortex_array::scalar_fn::builtin::boolean::Boolean;
+use vortex_array::scalar_fn::builtin::get_item::GetItem;
 use vortex_array::scalar_fn::builtin::operators::BooleanOperator;
 use vortex_array::validity::Validity;
+use vortex_buffer::BitBuffer;
+use vortex_buffer::BitBufferMut;
 use vortex_error::VortexResult;
 use vortex_error::vortex_bail;
 use vortex_error::vortex_ensure_eq;
 use vortex_expr::BoundExpression;
+use vortex_expr::get_item;
+use vortex_expr::is_not_null;
+use vortex_expr::lit;
+use vortex_expr::mask;
+use vortex_expr::pack;
+use vortex_expr::root;
 use vortex_functions::dynamic::DynamicExprUpdates;
+use vortex_functions::select::Select;
 use vortex_mask::Mask;
 use vortex_session::VortexSession;
 use vortex_session::registry::CachedId;
@@ -50,6 +64,7 @@ use crate::plan::PlanParts;
 use crate::plan::PlanRef;
 use crate::plan::PlanSlots;
 use crate::plan::PlanVTable;
+use crate::plan::optimize;
 use crate::plan::optimizer::PlanParentReduceRule;
 use crate::plan::optimizer::PlanReduceRule;
 
@@ -129,6 +144,9 @@ impl IndexPartitions {
 }
 
 /// One index of an [`Indexed`] plan, as the layout storing it exposes it to a scan.
+///
+/// A scan loads an index a partition at a time, from all of the partition's rows of the index
+/// child, and the index keeps what it loaded for every later claim and projection.
 pub trait PlanIndex: fmt::Debug + Send + Sync + 'static {
     /// Where the index's partitions live.
     fn partitions(&self) -> &IndexPartitions;
@@ -136,6 +154,37 @@ pub trait PlanIndex: fmt::Debug + Send + Sync + 'static {
     /// The index's claim on `predicate`, a boolean expression over the data, or `None` when it
     /// cannot answer it. `None` is always safe: the data answers it.
     fn claim(&self, predicate: &BoundExpression) -> VortexResult<Option<IndexClaim>>;
+
+    /// Whether [`project`](Self::project) can tell which fields of a struct the rows hold, so a
+    /// scan loads the index before it reads the data.
+    fn projects(&self) -> bool {
+        false
+    }
+
+    /// Whether `partition` was loaded.
+    fn is_loaded(&self, partition: usize) -> bool;
+
+    /// Loads `partition` from all of its rows of the index child, in the index child's dtype.
+    fn load(
+        &self,
+        partition: usize,
+        index_rows: ArrayRef,
+        session: &VortexSession,
+    ) -> VortexResult<()>;
+
+    /// The fields of `fields` that the rows of `partition` set in `rows` may hold, one bit per
+    /// field, or `None` to read every field. `rows` has one bit per data row of the partition,
+    /// which was loaded.
+    fn project(
+        &self,
+        partition: usize,
+        rows: &Mask,
+        fields: &StructFields,
+        session: &VortexSession,
+    ) -> VortexResult<Option<BitBuffer>> {
+        let _ = (partition, rows, fields, session);
+        Ok(None)
+    }
 }
 
 /// What an index can tell about one predicate.
@@ -147,28 +196,22 @@ pub struct IndexClaim {
     pub query: Arc<dyn IndexQuery>,
 }
 
-/// Answers one claimed predicate from an index's content.
+/// Answers one claimed predicate from an index's loaded partitions.
 pub trait IndexQuery: fmt::Debug + Send + Sync + 'static {
-    /// The rows of `partition` the index locates, one bit per data row of the partition, from
-    /// all of the partition's rows of the index child, in the index child's dtype.
-    fn resolve(
-        &self,
-        partition: usize,
-        index_rows: ArrayRef,
-        session: &VortexSession,
-    ) -> VortexResult<Mask>;
+    /// The rows of the loaded `partition` the index locates, one bit per data row of the
+    /// partition.
+    fn resolve(&self, partition: usize, session: &VortexSession) -> VortexResult<Mask>;
 }
 
-/// One index's claim on one predicate, with the answers of the partitions probed so far.
+/// One index's claim on one predicate, with the answers of the partitions resolved so far.
 struct Claim {
     /// The index child's slot.
     slot: usize,
     exact: bool,
-    partitions: IndexPartitions,
+    index: Arc<dyn PlanIndex>,
     query: Arc<dyn IndexQuery>,
-    /// Each probed partition's answer, shared by every plan derived from one indexed plan and
-    /// every execution of them, so a partition is probed once per file.
-    probes: RwLock<HashMap<usize, Mask>>,
+    /// Each resolved partition's answer, shared by every plan derived from one indexed plan.
+    answers: RwLock<HashMap<usize, Mask>>,
 }
 
 impl fmt::Debug for Claim {
@@ -176,34 +219,59 @@ impl fmt::Debug for Claim {
         f.debug_struct("Claim")
             .field("slot", &self.slot)
             .field("exact", &self.exact)
-            .field("probed", &self.probes.read().len())
+            .field("resolved", &self.answers.read().len())
             .finish()
     }
 }
 
 impl Claim {
-    /// The claim's answer over `rows`: the probed partitions' answers, `fill` elsewhere.
+    fn partitions(&self) -> &IndexPartitions {
+        self.index.partitions()
+    }
+
+    /// The answer of a built and loaded `partition`, resolved once.
+    fn answer(&self, partition: usize, session: &VortexSession) -> VortexResult<Option<Mask>> {
+        if self.partitions().is_declined(partition) || !self.index.is_loaded(partition) {
+            return Ok(None);
+        }
+        if let Some(answer) = self.answers.read().get(&partition) {
+            return Ok(Some(answer.clone()));
+        }
+        let answer = self.query.resolve(partition, session)?;
+        let data = self.partitions().data_rows(partition);
+        vortex_ensure_eq!(
+            answer.len() as u64,
+            data.end - data.start,
+            "Index in slot {} answered partition {partition} with the wrong length",
+            self.slot
+        );
+        self.answers
+            .write()
+            .entry(partition)
+            .or_insert_with(|| answer.clone());
+        Ok(Some(answer))
+    }
+
+    /// The claim's answer over `rows`: the loaded partitions' answers, `fill` elsewhere.
     fn mask(
         &self,
         rows: &Range<u64>,
         fill: bool,
         map: impl Fn(Mask) -> Mask,
+        session: &VortexSession,
     ) -> VortexResult<Mask> {
-        let probes = self.probes.read();
         let parts = self
-            .partitions
+            .partitions()
             .overlapping(rows)
             .map(|partition| {
-                let data = self.partitions.data_rows(partition);
+                let data = self.partitions().data_rows(partition);
                 let local = offsets(
                     &data.start,
                     rows.start.max(data.start)..rows.end.min(data.end),
                 )?;
-                Ok(match probes.get(&partition) {
-                    Some(probe) if !self.partitions.is_declined(partition) => {
-                        map(probe.slice(local))
-                    }
-                    _ => Mask::new(local.end - local.start, fill),
+                Ok(match self.answer(partition, session)? {
+                    Some(answer) => map(answer.slice(local)),
+                    None => Mask::new(local.end - local.start, fill),
                 })
             })
             .collect::<VortexResult<Vec<_>>>()?;
@@ -232,6 +300,8 @@ struct Indexes {
     indexes: Vec<Option<Arc<dyn PlanIndex>>>,
     /// The claims on each predicate seen so far; `None` when no index claims it.
     claims: Mutex<HashMap<BoundExpression, Option<Claims>>>,
+    /// The plan reading only the fields set in the key, with the rest filled with nulls.
+    narrowed: Mutex<HashMap<Vec<usize>, PlanRef>>,
 }
 
 impl fmt::Debug for Indexes {
@@ -243,6 +313,15 @@ impl fmt::Debug for Indexes {
 }
 
 impl Indexes {
+    /// The indexes that can narrow a projection, with their slots.
+    fn projecting(&self) -> impl Iterator<Item = (usize, &Arc<dyn PlanIndex>)> {
+        self.indexes
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, index)| Some((idx + 1, index.as_ref()?)))
+            .filter(|(_, index)| index.projects())
+    }
+
     /// The claims on `predicate`, planned once per predicate.
     fn claims(&self, predicate: &BoundExpression) -> VortexResult<Option<Claims>> {
         let mut claims = self.claims.lock();
@@ -292,12 +371,12 @@ impl Indexes {
             let claim = Arc::new(Claim {
                 slot: idx + 1,
                 exact: claim.exact,
-                partitions: index.partitions().clone(),
+                index: Arc::clone(index),
                 query: claim.query,
-                probes: RwLock::default(),
+                answers: RwLock::default(),
             });
             if claim.exact {
-                if claim.partitions.declined.is_empty() {
+                if claim.partitions().declined.is_empty() {
                     // Nothing can sharpen an exact answer over every row.
                     return Ok(Some(Claims {
                         exact: Some(Arc::clone(&claim)),
@@ -311,6 +390,97 @@ impl Indexes {
         }
         Ok((!pruning.is_empty()).then_some(Claims { exact, pruning }))
     }
+
+    /// The fields of `fields` that the rows `mask` selects of `rows` may hold, from the first
+    /// projecting index that answers for every overlapping partition, or `None` to read every
+    /// field. Non-nullable fields are always held.
+    fn held_fields(
+        &self,
+        fields: &StructFields,
+        rows: &Range<u64>,
+        mask: &Mask,
+        session: &VortexSession,
+    ) -> VortexResult<Option<BitBuffer>> {
+        'indexes: for (_, index) in self.projecting() {
+            let partitions = index.partitions();
+            let mut held = BitBufferMut::new_unset(fields.nfields());
+            for (field, dtype) in fields.fields().enumerate() {
+                if !dtype.is_nullable() {
+                    held.set(field);
+                }
+            }
+            for partition in partitions.overlapping(rows) {
+                let data = partitions.data_rows(partition);
+                let overlap = rows.start.max(data.start)..rows.end.min(data.end);
+                let selected = mask.slice(offsets(&rows.start, overlap.clone())?);
+                if selected.all_false() {
+                    continue;
+                }
+                if partitions.is_declined(partition) || !index.is_loaded(partition) {
+                    continue 'indexes;
+                }
+                let local = offsets(&data.start, overlap)?;
+                let partition_rows = Mask::concat(
+                    [
+                        Mask::new_false(local.start),
+                        selected,
+                        Mask::new_false(usize::try_from(data.end - data.start)? - local.end),
+                    ]
+                    .iter(),
+                )?;
+                let Some(partition_held) =
+                    index.project(partition, &partition_rows, fields, session)?
+                else {
+                    continue 'indexes;
+                };
+                for field in partition_held.set_indices() {
+                    held.set(field);
+                }
+            }
+            return Ok(Some(held.freeze()));
+        }
+        Ok(None)
+    }
+
+    /// The plan reading only the `held` fields of `data`, `dtype`, filling the rest with nulls.
+    fn narrowed(
+        &self,
+        dtype: &DType,
+        fields: &StructFields,
+        held: &BitBuffer,
+        data: PlanRef,
+        session: &VortexSession,
+    ) -> VortexResult<PlanRef> {
+        let key = held.set_indices().collect::<Vec<_>>();
+        if let Some(plan) = self.narrowed.lock().get(&key) {
+            return Ok(plan.clone());
+        }
+        let packed = pack(
+            fields.names().iter().zip(fields.fields()).enumerate().map(
+                |(field, (name, field_dtype))| {
+                    let value = if held.value(field) {
+                        get_item(name.clone(), root())
+                    } else {
+                        lit(Scalar::null(field_dtype))
+                    };
+                    (name.clone(), value)
+                },
+            ),
+            Nullability::NonNullable,
+        );
+        let expression = if dtype.is_nullable() {
+            mask(packed, is_not_null(root()))
+        } else {
+            packed
+        };
+        let plan = optimize(
+            EvalPlan::try_new(expression.bind(dtype)?, data)?.into_plan(),
+            session,
+        )?;
+        vortex_ensure_eq!(plan.dtype(), dtype, "Narrowed projection changed the dtype");
+        self.narrowed.lock().insert(key, plan.clone());
+        Ok(plan)
+    }
 }
 
 /// The operands of `expression` when it is a boolean `AND`.
@@ -322,15 +492,27 @@ fn and_members(expression: &BoundExpression) -> Option<&[BoundExpression]> {
         .then(|| expression.children())
 }
 
+/// Whether `expression` reads its whole scope somewhere, rather than only through `get_item` or
+/// `select`, which read just the fields they name.
+fn reads_whole_root(expression: &BoundExpression) -> bool {
+    expression.is_root()
+        || (!expression.is::<GetItem>()
+            && !expression.is::<Select>()
+            && expression.children().iter().any(reads_whole_root))
+}
+
 /// What an indexed plan produces.
 #[derive(Clone, Debug)]
 enum Mode {
-    /// Its data.
+    /// Its data, reading only the fields a projecting index says the selected rows hold.
     Data,
     /// A pruning proof, true for the rows some claim proves false.
     Prune(Arc<[Arc<Claim>]>),
     /// A predicate the claim answers exactly, evaluated over the data where it cannot.
     Filter(Arc<Claim>),
+    /// Nothing, as a pruning proof that proves no row false, after loading the partitions the
+    /// projecting indexes need to narrow a projection of the selected rows.
+    Probe,
 }
 
 /// Indexed-plan-specific data.
@@ -346,9 +528,12 @@ pub struct IndexedData {
 /// a plan answering the predicate from the index: `refute(predicate)`, the pruning proof a filter
 /// plans for each conjunct, becomes a plan with no data slot that probes every claiming index,
 /// and a non-nullable predicate an index answers exactly becomes a plan that probes that index
-/// and evaluates the predicate over the data only where a partition declined. Probes read whole
-/// index partitions and keep their answers, so each partition is probed once per file. A plan
-/// that reads the data is optimized to its data alone.
+/// and evaluates the predicate over the data only where a partition declined. Probes load whole
+/// index partitions, which the indexes keep, so each partition is read once per file.
+///
+/// A plan reading its data is optimized to its data alone, unless an index can tell which fields
+/// of a struct the selected rows hold: such a plan reads only those fields and fills the rest
+/// with nulls, once a probe plan from [`probe_plans`] loaded the partitions it needs.
 #[derive(Clone, Debug)]
 pub struct Indexed;
 
@@ -372,6 +557,7 @@ impl IndexedPlan {
                 indexes: Arc::new(Indexes {
                     indexes,
                     claims: Mutex::default(),
+                    narrowed: Mutex::default(),
                 }),
                 mode: Mode::Data,
             },
@@ -379,9 +565,17 @@ impl IndexedPlan {
         .into_typed()
     }
 
-    /// Returns whether this plan proves rows false from its indexes.
+    /// Returns whether this plan proves rows false from its indexes, or loads them to narrow a
+    /// projection.
     pub fn is_pruning(&self) -> bool {
-        matches!(self.data().mode, Mode::Prune(_))
+        matches!(self.data().mode, Mode::Prune(_) | Mode::Probe)
+    }
+
+    /// Whether this plan reads its data and an index can narrow which fields it reads.
+    fn narrows(&self) -> bool {
+        matches!(self.data().mode, Mode::Data)
+            && self.dtype().is_struct()
+            && self.data().indexes.projecting().next().is_some()
     }
 
     fn with_mode(&self, dtype: DType, data: Option<PlanRef>, mode: Mode) -> Self {
@@ -400,6 +594,32 @@ impl IndexedPlan {
         }
         .into_typed()
     }
+}
+
+/// The plans that load what the narrowing indexed plans in `projection` need, each over the
+/// rows of `projection`, for a scan to run with its pruning plans before it compiles any
+/// projection. Indexed plans over another row domain, such as one chunk of a concatenation, are
+/// not probed, so they read every field.
+pub(crate) fn probe_plans(projection: &PlanRef) -> VortexResult<Vec<PlanRef>> {
+    fn walk(plan: &PlanRef, row_count: u64, probes: &mut Vec<PlanRef>) -> VortexResult<()> {
+        if let Some(indexed) = plan.as_opt::<Indexed>()
+            && indexed.narrows()
+        {
+            let dtype = DType::Bool(Nullability::NonNullable);
+            probes.push(indexed.with_mode(dtype, None, Mode::Probe).into_plan());
+            return Ok(());
+        }
+        for child in plan.children() {
+            let child = child?;
+            if child.row_count() == row_count {
+                walk(child, row_count, probes)?;
+            }
+        }
+        Ok(())
+    }
+    let mut probes = Vec::new();
+    walk(projection, projection.row_count(), &mut probes)?;
+    Ok(probes)
 }
 
 impl PlanVTable for Indexed {
@@ -423,6 +643,7 @@ impl PlanVTable for Indexed {
                 )
             }
             Mode::Filter(claim) => write!(formatter, " filter={}", claim.slot),
+            Mode::Probe => write!(formatter, " probe"),
         }
     }
 
@@ -437,8 +658,10 @@ impl PlanVTable for Indexed {
     ) -> VortexResult<()> {
         slots.check_len("Indexed", 1 + data.indexes.indexes.len())?;
         match (&data.mode, slots.get(DATA)?) {
-            (Mode::Prune(_), None) => Ok(()),
-            (Mode::Prune(_), Some(_)) => vortex_bail!("Indexed pruning plan has a data child"),
+            (Mode::Prune(_) | Mode::Probe, None) => Ok(()),
+            (Mode::Prune(_) | Mode::Probe, Some(_)) => {
+                vortex_bail!("Indexed pruning plan has a data child")
+            }
             (_, None) => vortex_bail!("Indexed plan has no data child"),
             (_, Some(child)) => {
                 if child.dtype() != plan.dtype() || child.row_count() != plan.row_count() {
@@ -457,50 +680,73 @@ impl PlanVTable for Indexed {
         }
     }
 
-    /// A data plan compiles as its data. A pruning plan, and a filter plan over partitions that
-    /// were all built, read the partitions of the claimed indexes no earlier execution probed,
-    /// probe them, keep the answers, and emit them over the selected rows. A filter plan over a
-    /// declined partition compiles its fallback evaluation of the data instead.
+    /// A data plan compiles as its data, narrowed to the fields its loaded projecting index says
+    /// the selected rows hold. A pruning, probe or filter plan over partitions that were all
+    /// built reads the partitions of its indexes no earlier execution loaded, loads them, and
+    /// emits its answer over the selected rows. A filter plan over a declined partition compiles
+    /// its fallback evaluation of the data instead.
     fn compile(
         plan: &Plan<Self>,
         rows: Range<u64>,
         mask: &Mask,
         compiler: &mut Compiler<'_>,
     ) -> VortexResult<Option<Chain>> {
+        let indexes = &plan.data().indexes;
         match &plan.data().mode {
-            Mode::Data => compiler.compile(&plan.slot_required(DATA)?, rows, mask),
-            Mode::Filter(claim) if !claim.partitions.covers(&rows) => {
+            Mode::Data => {
+                let data = plan.slot_required(DATA)?;
+                if plan.narrows()
+                    && let Some(fields) = plan.dtype().as_struct_fields_opt()
+                    && let Some(held) =
+                        indexes.held_fields(fields, &rows, mask, compiler.session())?
+                    && held.true_count() < fields.nfields()
+                {
+                    let narrowed =
+                        indexes.narrowed(plan.dtype(), fields, &held, data, compiler.session())?;
+                    return compiler.compile(&narrowed, rows, mask);
+                }
+                compiler.compile(&data, rows, mask)
+            }
+            Mode::Filter(claim) if !claim.partitions().covers(&rows) => {
                 compiler.compile(&plan.slot_required(DATA)?, rows, mask)
             }
             Mode::Filter(claim) => {
-                let probed = Arc::clone(claim);
+                let mut loads = Loads::default();
+                loads.add(claim.slot, &claim.index, &rows, mask)?;
+                let claim = Arc::clone(claim);
                 let dtype = plan.dtype().clone();
-                compile_probes(
-                    plan,
-                    std::slice::from_ref(claim),
-                    rows.clone(),
-                    mask,
-                    compiler,
-                    move |selection| emit(&dtype, probed.mask(&rows, false, |m| m)?, &selection),
-                )
+                loads.compile(plan, mask, compiler, move |selection, session| {
+                    emit(
+                        &dtype,
+                        claim.mask(&rows, false, |m| m, session)?,
+                        &selection,
+                    )
+                })
             }
             Mode::Prune(claims) => {
-                let probed = Arc::clone(claims);
+                let mut loads = Loads::default();
+                for claim in claims.iter() {
+                    loads.add(claim.slot, &claim.index, &rows, mask)?;
+                }
+                let claims = Arc::clone(claims);
                 let dtype = plan.dtype().clone();
-                compile_probes(
-                    plan,
-                    claims,
-                    rows.clone(),
-                    mask,
-                    compiler,
-                    move |selection| {
-                        let mut refuted = Mask::new_false(usize::try_from(rows.end - rows.start)?);
-                        for claim in probed.iter() {
-                            refuted = refuted | &claim.mask(&rows, false, |probe| !probe)?;
-                        }
-                        emit(&dtype, refuted, &selection)
-                    },
-                )
+                loads.compile(plan, mask, compiler, move |selection, session| {
+                    let mut refuted = Mask::new_false(usize::try_from(rows.end - rows.start)?);
+                    for claim in claims.iter() {
+                        refuted = refuted | &claim.mask(&rows, false, |probe| !probe, session)?;
+                    }
+                    emit(&dtype, refuted, &selection)
+                })
+            }
+            Mode::Probe => {
+                let mut loads = Loads::default();
+                for (slot, index) in indexes.projecting() {
+                    loads.add(slot, index, &rows, mask)?;
+                }
+                let dtype = plan.dtype().clone();
+                loads.compile(plan, mask, compiler, move |selection, _| {
+                    emit(&dtype, Mask::new_false(selection.len()), &selection)
+                })
             }
         }
     }
@@ -520,37 +766,28 @@ fn emit(dtype: &DType, values: Mask, selection: &Mask) -> VortexResult<ArrayRef>
     array.filter(selection.clone())
 }
 
-/// The partitions of one index child that the claims reading it still need probed.
-struct Read {
-    slot: usize,
-    dtype: DType,
-    /// Each partition, its index-child rows and the claims probing it, in partition order.
-    partitions: Vec<(usize, Range<u64>, Vec<Arc<Claim>>)>,
-    /// Whether a chain reads the partitions, which it does unless they hold no index rows.
-    compiled: bool,
+/// The partitions of each index child that a plan needs loaded and no execution loaded yet.
+#[derive(Default)]
+struct Loads {
+    /// For each index child's slot, its index and the partitions to load.
+    slots: BTreeMap<usize, (Arc<dyn PlanIndex>, BTreeSet<usize>)>,
 }
 
-/// Compiles the probes `claims` still need over `rows` under `mask`, then emits what `finish`
-/// makes of the kept answers, given the selection.
-fn compile_probes(
-    plan: &IndexedPlan,
-    claims: &[Arc<Claim>],
-    rows: Range<u64>,
-    mask: &Mask,
-    compiler: &mut Compiler<'_>,
-    finish: impl FnOnce(Mask) -> VortexResult<ArrayRef> + Send + 'static,
-) -> VortexResult<Option<Chain>> {
-    if mask.all_false() {
-        return Ok(None);
-    }
-    let mut needed: BTreeMap<usize, BTreeMap<usize, Vec<Arc<Claim>>>> = BTreeMap::new();
-    for claim in claims {
-        let probes = claim.probes.read();
-        for partition in claim.partitions.overlapping(&rows) {
-            if claim.partitions.is_declined(partition) || probes.contains_key(&partition) {
+impl Loads {
+    /// Adds the partitions of `index`, in `slot`, holding rows `mask` selects of `rows`.
+    fn add(
+        &mut self,
+        slot: usize,
+        index: &Arc<dyn PlanIndex>,
+        rows: &Range<u64>,
+        mask: &Mask,
+    ) -> VortexResult<()> {
+        let partitions = index.partitions();
+        for partition in partitions.overlapping(rows) {
+            if partitions.is_declined(partition) || index.is_loaded(partition) {
                 continue;
             }
-            let data = claim.partitions.data_rows(partition);
+            let data = partitions.data_rows(partition);
             let selected = offsets(
                 &rows.start,
                 rows.start.max(data.start)..rows.end.min(data.end),
@@ -558,93 +795,86 @@ fn compile_probes(
             if mask.slice(selected).all_false() {
                 continue;
             }
-            needed
-                .entry(claim.slot)
-                .or_default()
-                .entry(partition)
-                .or_default()
-                .push(Arc::clone(claim));
+            self.slots
+                .entry(slot)
+                .or_insert_with(|| (Arc::clone(index), BTreeSet::new()))
+                .1
+                .insert(partition);
         }
+        Ok(())
     }
 
-    let selection = mask.clone();
-    if needed.is_empty() {
-        return Ok(Some(Chain::new(OnceSource::new(finish(selection)?))));
-    }
-
-    let mut reads = Vec::with_capacity(needed.len());
-    let mut chains = Vec::new();
-    let mut dtypes = Vec::new();
-    for (slot, partitions) in needed {
-        let index = plan.slot_required(slot)?;
-        let partitions = partitions
-            .into_iter()
-            .map(|(partition, claims)| {
-                let rows = claims[0].partitions.index_rows(partition);
-                (partition, rows, claims)
-            })
-            .collect::<Vec<_>>();
-        let start = partitions.first().map_or(0, |(_, rows, _)| rows.start);
-        let end = partitions.last().map_or(0, |(_, rows, _)| rows.end);
-        let mut compiled = false;
-        if start < end {
-            let mut selected = Vec::with_capacity(partitions.len());
-            for (_, rows, _) in &partitions {
-                let rows = offsets(&start, rows.clone())?;
-                selected.push((rows.start, rows.end));
-            }
-            let span = Mask::from_slices(usize::try_from(end - start)?, selected);
-            if let Some(chain) = compiler.compile(&index, start..end, &span)? {
-                chains.push(chain);
-                dtypes.push(index.dtype().clone());
-                compiled = true;
-            }
+    /// Reads and loads the partitions, then emits what `finish` makes of the selection.
+    fn compile(
+        self,
+        plan: &IndexedPlan,
+        mask: &Mask,
+        compiler: &mut Compiler<'_>,
+        finish: impl FnOnce(Mask, &VortexSession) -> VortexResult<ArrayRef> + Send + 'static,
+    ) -> VortexResult<Option<Chain>> {
+        if mask.all_false() {
+            return Ok(None);
         }
-        reads.push(Read {
-            slot,
-            dtype: index.dtype().clone(),
-            partitions,
-            compiled,
-        });
-    }
+        let selection = mask.clone();
+        if self.slots.is_empty() {
+            let batch = finish(selection, compiler.session())?;
+            return Ok(Some(Chain::new(OnceSource::new(batch))));
+        }
 
-    let source = WholeSource::new_many(dtypes, move |wholes, cx| {
-        let mut wholes = wholes.into_iter();
-        for read in reads {
-            let whole = match read.compiled {
-                true => wholes.next(),
-                false => None,
-            };
-            let mut offset = 0;
-            for (partition, rows, claims) in read.partitions {
-                let len = usize::try_from(rows.end - rows.start)?;
-                let index_rows = match &whole {
-                    Some(whole) => whole.slice(offset..offset + len)?,
-                    None => Canonical::try_empty(&read.dtype)?.into_array(),
-                };
-                offset += len;
-                for claim in claims {
-                    let answer =
-                        claim
-                            .query
-                            .resolve(partition, index_rows.clone(), cx.session())?;
-                    let data = claim.partitions.data_rows(partition);
-                    vortex_ensure_eq!(
-                        answer.len() as u64,
-                        data.end - data.start,
-                        "Index in slot {} answered partition {partition} with the wrong length",
-                        read.slot
-                    );
-                    claim.probes.write().entry(partition).or_insert(answer);
+        let mut reads = Vec::with_capacity(self.slots.len());
+        let mut chains = Vec::new();
+        let mut dtypes = Vec::new();
+        for (slot, (index, partitions)) in self.slots {
+            let child = plan.slot_required(slot)?;
+            let partitions = partitions
+                .into_iter()
+                .map(|partition| (partition, index.partitions().index_rows(partition)))
+                .collect::<Vec<_>>();
+            let start = partitions.first().map_or(0, |(_, rows)| rows.start);
+            let end = partitions.last().map_or(0, |(_, rows)| rows.end);
+            let mut compiled = false;
+            if start < end {
+                let selected = partitions
+                    .iter()
+                    .map(|(_, rows)| {
+                        offsets(&start, rows.clone()).map(|rows| (rows.start, rows.end))
+                    })
+                    .collect::<VortexResult<Vec<_>>>()?;
+                let span = Mask::from_slices(usize::try_from(end - start)?, selected);
+                if let Some(chain) = compiler.compile(&child, start..end, &span)? {
+                    chains.push(chain);
+                    dtypes.push(child.dtype().clone());
+                    compiled = true;
                 }
             }
+            reads.push((index, child.dtype().clone(), partitions, compiled));
         }
-        finish(selection)
-    });
-    Ok(Some(compiler.join_with(chains, |_| UNBOUNDED, source)))
+
+        let source = WholeSource::new_many(dtypes, move |wholes, cx| {
+            let mut wholes = wholes.into_iter();
+            for (index, dtype, partitions, compiled) in reads {
+                let whole = if compiled { wholes.next() } else { None };
+                let mut offset = 0;
+                for (partition, rows) in partitions {
+                    let len = usize::try_from(rows.end - rows.start)?;
+                    let index_rows = match &whole {
+                        Some(whole) => whole.slice(offset..offset + len)?,
+                        None => Canonical::try_empty(&dtype)?.into_array(),
+                    };
+                    offset += len;
+                    if !index.is_loaded(partition) {
+                        index.load(partition, index_rows, cx.session())?;
+                    }
+                }
+            }
+            finish(selection, cx.session())
+        });
+        Ok(Some(compiler.join_with(chains, |_| UNBOUNDED, source)))
+    }
 }
 
-/// Rewrites a predicate over an indexed data plan into a plan answering it from the indexes.
+/// Rewrites a predicate over an indexed data plan into a plan answering it from the indexes, and
+/// an expression that reads only some fields of the data into one over the data alone.
 #[derive(Debug)]
 pub(crate) struct ExpressionIndexedRule;
 
@@ -674,32 +904,38 @@ impl PlanParentReduceRule<Indexed> for ExpressionIndexedRule {
             ));
         }
         // Null rows are false in an index's answer, so only a predicate without nulls is exact.
-        if !expression.dtype().is_boolean() || expression.dtype().is_nullable() {
-            return Ok(None);
+        if expression.dtype().is_boolean()
+            && !expression.dtype().is_nullable()
+            && let Some(exact) = child
+                .data()
+                .indexes
+                .claims(expression)?
+                .and_then(|claims| claims.exact)
+        {
+            let fallback = EvalPlan::try_new(expression.clone(), child.slot_required(DATA)?)?;
+            return Ok(Some(
+                child
+                    .with_mode(
+                        expression.dtype().clone(),
+                        Some(fallback.into_plan()),
+                        Mode::Filter(exact),
+                    )
+                    .into_plan(),
+            ));
         }
-        let Some(exact) = child
-            .data()
-            .indexes
-            .claims(expression)?
-            .and_then(|claims| claims.exact)
-        else {
-            return Ok(None);
-        };
-        let fallback = EvalPlan::try_new(expression.clone(), child.slot_required(DATA)?)?;
-        Ok(Some(
-            child
-                .with_mode(
-                    expression.dtype().clone(),
-                    Some(fallback.into_plan()),
-                    Mode::Filter(exact),
-                )
-                .into_plan(),
-        ))
+        // Reading named fields of the data reads only those, so narrowing has nothing to add.
+        if child.narrows() && !reads_whole_root(expression) {
+            return Ok(Some(
+                EvalPlan::try_new(expression.clone(), child.slot_required(DATA)?)?.into_plan(),
+            ));
+        }
+        Ok(None)
     }
 }
 
-/// Replaces an indexed data plan by its data: a scan reads the data through it and never its
-/// indexes, which only the plans answering predicates read.
+/// Replaces an indexed data plan by its data, unless an index narrows which of its fields it
+/// reads: a scan then reads the data through it and never its indexes, which only the plans
+/// answering predicates read.
 #[derive(Debug)]
 pub(crate) struct IndexedDataRule;
 
@@ -710,7 +946,7 @@ impl PlanReduceRule<Indexed> for IndexedDataRule {
         _session: &VortexSession,
     ) -> VortexResult<Option<PlanRef>> {
         match plan.data().mode {
-            Mode::Data => plan.slot(DATA),
+            Mode::Data if !plan.narrows() => plan.slot(DATA),
             _ => Ok(None),
         }
     }
