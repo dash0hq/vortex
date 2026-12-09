@@ -1166,6 +1166,387 @@ async fn partition_len_must_align_with_the_data_block_len(
     Ok(())
 }
 
+/// The scan-v2 path: an indexed layout lowers to a plan whose filter conjuncts the indexes prune
+/// or answer, with the reader's semantics.
+mod v2 {
+    use std::future::poll_fn;
+    use std::ops::Range;
+    use std::sync::Arc;
+
+    use parking_lot::Mutex;
+    use roaring::RoaringBitmap;
+    use vortex_array::IntoArray;
+    use vortex_array::VortexSessionExecute;
+    use vortex_array::arrays::StructArray;
+    use vortex_array::arrays::VarBinViewArray;
+    use vortex_array::arrays::struct_::StructArrayExt;
+    use vortex_array::dtype::FieldPath;
+    use vortex_buffer::Alignment;
+    use vortex_error::VortexResult;
+    use vortex_expr::Expression;
+    use vortex_expr::col;
+    use vortex_expr::eq;
+    use vortex_expr::lit;
+    use vortex_expr::root;
+    use vortex_functions::expr::like;
+    use vortex_mask::Mask;
+    use vortex_scan::execution::SegmentLocation;
+    use vortex_scan::planning::driver::Progress;
+    use vortex_scan::planning::driver::Run;
+    use vortex_scan::planning::planner::Planner;
+    use vortex_scan::planning::planner::WorkScope;
+    use vortex_session::VortexSession;
+
+    use super::*;
+    use crate::layouts::table::TableStrategy;
+    use crate::scan::v2::ChunkPlanner;
+    use crate::scan::v2::PreparedScan;
+    use crate::scan::v2::PrunePlanner;
+    use crate::scan::v2::ScanBuilder as V2ScanBuilder;
+    use crate::scan::v2::ScanFile;
+
+    /// What a V2 scan returned, and the rows its pruning plans kept before any data was read.
+    struct Scanned {
+        rows: Vec<String>,
+        kept: Option<Mask>,
+    }
+
+    fn scan_file(segments: Arc<dyn SegmentSource>, layout: &LayoutRef) -> VortexResult<ScanFile> {
+        let mut count = 0;
+        for layout in layout.depth_first_traversal() {
+            for id in layout?.segment_ids() {
+                count = count.max(*id as usize + 1);
+            }
+        }
+        Ok(ScanFile {
+            layout: Arc::clone(layout),
+            locations: (0..count as u64)
+                .map(|offset| SegmentLocation {
+                    offset,
+                    length: 0,
+                    alignment: Alignment::none(),
+                })
+                .collect(),
+            segments,
+            cache: None,
+        })
+    }
+
+    fn prepare(
+        session: &VortexSession,
+        layout: &LayoutRef,
+        segments: Arc<dyn SegmentSource>,
+        filter: &Expression,
+    ) -> VortexResult<Arc<PreparedScan>> {
+        Ok(Arc::new(
+            V2ScanBuilder::new(session.clone(), scan_file(segments, layout)?)
+                .with_some_filter(Some(filter.bind(layout.dtype())?))
+                .prepare()?,
+        ))
+    }
+
+    /// Runs a prepared scan the way an engine composes it: pruning, then chunks.
+    async fn run(scan: &Arc<PreparedScan>) -> VortexResult<(Vec<ArrayRef>, Option<Mask>)> {
+        let rows: Range<u64> = scan.rows().clone();
+        let kept = Arc::new(Mutex::new(None));
+        let chunks = {
+            let scan = Arc::clone(scan);
+            let rows = rows.clone();
+            let kept = Arc::clone(&kept);
+            move |pruned: Option<Mask>| -> Box<dyn Planner> {
+                *kept.lock() = pruned.clone();
+                let selection = scan.selection().clone();
+                Box::new(ChunkPlanner::new(scan, rows, selection, pruned))
+            }
+        };
+        let root = Box::new(PrunePlanner::new(
+            Arc::clone(scan),
+            rows.clone(),
+            Box::new(chunks),
+        ));
+        let io = scan.io();
+        let mut run = Run::new();
+        run.admit(
+            root,
+            WorkScope {
+                file_ordinal: 0,
+                rows,
+            },
+            io.session(),
+        );
+        let mut batches = Vec::new();
+        loop {
+            match run.advance()? {
+                Progress::Batch(batch) => batches.push(batch),
+                Progress::Spawn(scope, chunk) => {
+                    run.admit(chunk, scope, io.session());
+                }
+                Progress::RootDone(_) if run.live_roots() > 0 => {}
+                Progress::RootDone(_) | Progress::Idle => break,
+                Progress::Waiting => poll_fn(|cx| run.poll_completion(cx)).await?,
+            }
+        }
+        batches.sort_by_key(|batch| batch.scope.rows.start);
+        let kept = kept.lock().clone();
+        Ok((batches.into_iter().map(|batch| batch.array).collect(), kept))
+    }
+
+    fn strings(session: &VortexSession, arrays: Vec<ArrayRef>) -> VortexResult<Vec<String>> {
+        let mut ctx = session.create_execution_ctx();
+        let mut rows = Vec::new();
+        for array in arrays {
+            let array = match array.dtype().is_struct() {
+                true => array
+                    .execute::<StructArray>(&mut ctx)?
+                    .unmasked_field(0)
+                    .clone(),
+                false => array,
+            };
+            let text = array.execute::<VarBinViewArray>(&mut ctx)?;
+            rows.extend(
+                (0..text.len())
+                    .map(|idx| String::from_utf8_lossy(text.bytes_at(idx).as_slice()).into_owned()),
+            );
+        }
+        Ok(rows)
+    }
+
+    async fn scan(
+        session: &VortexSession,
+        layout: &LayoutRef,
+        segments: Arc<dyn SegmentSource>,
+        filter: Expression,
+    ) -> VortexResult<Scanned> {
+        let (arrays, kept) = run(&prepare(session, layout, segments, &filter)?).await?;
+        Ok(Scanned {
+            rows: strings(session, arrays)?,
+            kept,
+        })
+    }
+
+    fn rows_where(keep: impl Fn(usize) -> bool) -> Mask {
+        Mask::from_iter((0..ROWS.len()).map(keep))
+    }
+
+    fn matching(value: &str) -> Vec<String> {
+        ROWS.iter()
+            .filter(|row| row.contains(value))
+            .map(|row| row.to_string())
+            .collect()
+    }
+
+    fn needle() -> Expression {
+        like(root(), lit("%needle%"))
+    }
+
+    /// The regression: V2 had no plan for `vortex.indexed`, so this failed with
+    /// `No physical plan implementation for layout 'vortex.indexed'`.
+    #[tokio::test]
+    async fn exact_index_prunes_and_answers_the_filter() -> VortexResult<()> {
+        let session = session_with_exact_index();
+        let (layout, segments) = write(&session, exact_configs()).await?;
+        let scanned = scan(&session, &layout, segments, eq(root(), lit(ROWS[2]))).await?;
+        assert_eq!(scanned.rows, vec![ROWS[2].to_string()]);
+        assert_eq!(scanned.kept, Some(rows_where(|row| row == 2)));
+        Ok(())
+    }
+
+    /// A superset claim prunes the rows it does not locate, and the data still decides the rest:
+    /// row 2 survives pruning but does not hold the needle.
+    #[tokio::test]
+    async fn superset_index_prunes_and_the_data_rechecks() -> VortexResult<()> {
+        let session = new_session();
+        let (layout, segments) = write(
+            &session,
+            vec![IndexConfig::with_defaults(FixedSupersetIndex::new_ref(
+                "test.idx.fixed",
+                RoaringBitmap::from_iter([1u32, 2, 9]),
+            ))],
+        )
+        .await?;
+        let scanned = scan(&session, &layout, segments, needle()).await?;
+        assert_eq!(scanned.rows, matching("needle"));
+        assert_eq!(
+            scanned.kept,
+            Some(rows_where(|row| matches!(row, 1 | 2 | 9)))
+        );
+        Ok(())
+    }
+
+    /// Every claim's answer narrows the rows, as the reader intersects them.
+    #[tokio::test]
+    async fn superset_claims_intersect() -> VortexResult<()> {
+        let session = new_session();
+        let (layout, segments) = write(
+            &session,
+            vec![
+                IndexConfig::with_defaults(FixedSupersetIndex::new_ref(
+                    "test.idx.fixed_a",
+                    RoaringBitmap::from_iter([1u32, 2, 9]),
+                )),
+                IndexConfig::with_defaults(FixedSupersetIndex::new_ref(
+                    "test.idx.fixed_b",
+                    RoaringBitmap::from_iter([2u32, 9, 10]),
+                )),
+            ],
+        )
+        .await?;
+        let scanned = scan(&session, &layout, segments, needle()).await?;
+        assert_eq!(scanned.rows, vec![ROWS[9].to_string()]);
+        assert_eq!(scanned.kept, Some(rows_where(|row| matches!(row, 2 | 9))));
+        Ok(())
+    }
+
+    /// A conjunct no index claims is pruned by the one that is claimed, and both are evaluated.
+    #[tokio::test]
+    async fn conjunction_is_pruned_by_its_claimed_conjunct() -> VortexResult<()> {
+        let session = session_with_exact_index();
+        let (layout, segments) = write(&session, exact_configs()).await?;
+        let filter = and(eq(root(), lit(ROWS[9])), needle());
+        let scanned = scan(&session, &layout, segments, filter).await?;
+        assert_eq!(scanned.rows, vec![ROWS[9].to_string()]);
+        assert_eq!(scanned.kept, Some(rows_where(|row| row == 9)));
+        Ok(())
+    }
+
+    /// An index kind the session does not know is never read, and the data answers.
+    #[tokio::test]
+    async fn unregistered_index_kind_reads_the_data() -> VortexResult<()> {
+        let (layout, segments) = write(&session_with_exact_index(), exact_configs()).await?;
+        let session = new_session();
+        let data = layout
+            .slot(0)?
+            .ok_or_else(|| vortex_err!("indexed layout has a data child"))?;
+        let index = layout
+            .slot(1)?
+            .ok_or_else(|| vortex_err!("an index was configured"))?;
+        // What deserializing gives a session whose registry lacks the kind.
+        let mut spec = layout.as_::<Indexed>().indexes()[0].clone();
+        spec.vtable = None;
+        let layout =
+            IndexedLayout::try_new(Arc::clone(&data), vec![index], vec![spec])?.into_layout();
+        let filter = eq(root(), lit(ROWS[2]));
+        let scanned = scan(
+            &session,
+            &layout,
+            Arc::clone(&segments) as _,
+            filter.clone(),
+        )
+        .await?;
+        let unindexed = scan(&session, &data, segments, filter).await?;
+        assert_eq!(scanned.rows, vec![ROWS[2].to_string()]);
+        assert_eq!(scanned.kept, unindexed.kept);
+        Ok(())
+    }
+
+    /// A declined partition proves nothing: its rows survive pruning and the data answers them,
+    /// while the built partitions still prune and answer.
+    #[rstest]
+    #[case::in_declined(ROWS[5])]
+    #[case::in_built(ROWS[2])]
+    #[case::in_last(ROWS[9])]
+    #[tokio::test]
+    async fn declined_partition_falls_back_to_the_data(
+        #[case] value: &'static str,
+    ) -> VortexResult<()> {
+        let session = session_with_exact_index();
+        let (layout, segments) = write_with(
+            &session,
+            partitioned_strategy(vec![partitioned(
+                IndexConfig::with_defaults(ExactValueIndex::declining_partitions_containing(
+                    ROWS[5],
+                )),
+                BLOCK_LEN as u64,
+            )?]),
+        )
+        .await?;
+        let scanned = scan(&session, &layout, segments, eq(root(), lit(value))).await?;
+        assert_eq!(scanned.rows, vec![value.to_string()]);
+        let declined = 4..8;
+        assert_eq!(
+            scanned.kept,
+            Some(rows_where(
+                |row| declined.contains(&row) || ROWS[row] == value
+            ))
+        );
+        Ok(())
+    }
+
+    /// Each index partition is probed once per file, however many scans or splits ask for it.
+    #[tokio::test]
+    async fn probes_are_shared_across_scans_of_a_file() -> VortexResult<()> {
+        let session = session_with_exact_index();
+        let (layout, segments) = write_with(
+            &session,
+            partitioned_strategy(vec![partitioned(
+                IndexConfig::with_defaults(ExactValueIndex::new_ref()),
+                BLOCK_LEN as u64,
+            )?]),
+        )
+        .await?;
+        let index = layout
+            .slot(1)?
+            .ok_or_else(|| vortex_err!("an index was configured"))?;
+        let index_segments = segment_ids(&index)?;
+        let counting = Arc::new(CountingSegments {
+            inner: segments,
+            requested: Mutex::new(Vec::new()),
+        });
+        let prepared = prepare(
+            &session,
+            &layout,
+            Arc::clone(&counting) as Arc<dyn SegmentSource>,
+            &eq(root(), lit(ROWS[9])),
+        )?;
+        let index_reads = || {
+            counting
+                .requested
+                .lock()
+                .iter()
+                .filter(|id| index_segments.contains(id))
+                .count()
+        };
+        for _ in 0..2 {
+            let (arrays, kept) = run(&prepared).await?;
+            assert_eq!(strings(&session, arrays)?, vec![ROWS[9].to_string()]);
+            assert_eq!(kept, Some(rows_where(|row| row == 9)));
+        }
+        assert_eq!(index_reads(), index_segments.len());
+        Ok(())
+    }
+
+    /// An indexed column of a struct, as a table writes it, prunes through the struct.
+    #[tokio::test]
+    async fn indexed_struct_field_prunes() -> VortexResult<()> {
+        let session = session_with_exact_index();
+        let table = TableStrategy::new(
+            Arc::new(FlatLayoutStrategy::default()),
+            Arc::new(FlatLayoutStrategy::default()),
+        )
+        .with_field_writer(
+            FieldPath::from_name("text"),
+            Arc::new(strategy(exact_configs())),
+        );
+        let ctx = ArrayContext::empty();
+        let segments = Arc::new(TestSegments::default());
+        let (ptr, eof) = SequenceId::root().split();
+        let column = StructArray::from_fields(&[("text", text_column())])?.into_array();
+        let layout = table
+            .write_stream(
+                ctx.into(),
+                Arc::<TestSegments>::clone(&segments),
+                column.to_array_stream().sequenced(ptr),
+                eof,
+                &session,
+            )
+            .await?;
+        let scanned = scan(&session, &layout, segments, eq(col("text"), lit(ROWS[2]))).await?;
+        assert_eq!(scanned.rows, vec![ROWS[2].to_string()]);
+        assert_eq!(scanned.kept, Some(rows_where(|row| row == 2)));
+        Ok(())
+    }
+}
+
 /// A test-only sorted value index, present to exercise the [`super::IndexExactness::Exact`] path
 /// that a real posting-list index kind (such as an n-gram index) would rarely reach for equality
 /// queries.

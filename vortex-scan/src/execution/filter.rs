@@ -43,6 +43,7 @@ use crate::execution::pipeline::Scan;
 use crate::execution::pipeline::Split;
 use crate::plan::Eval;
 use crate::plan::FilterPlan;
+use crate::plan::Indexed;
 use crate::plan::PlanRef;
 use crate::plan::RowIdx;
 use crate::plan::Zoned;
@@ -50,6 +51,7 @@ use crate::plan::builtins::zoned::contains_stat_fn;
 use crate::plan::optimize;
 use crate::plan::optimize::optimize_pruning;
 use crate::plan::plan_row_idx_expression;
+use crate::plan::refute;
 use crate::planning::planner::Planner;
 use crate::planning::planner::PlannerOutput;
 use crate::planning::planner::State;
@@ -138,15 +140,28 @@ impl FilterPlans {
                 // sibling's.
                 let mut pruning = Vec::new();
                 for member in expression.members(idx) {
-                    let Some(falsified) = member.falsify(session)? else {
-                        continue;
-                    };
-                    let plan = optimize_pruning(
-                        plan_row_idx_expression(falsified, root.clone(), session)?,
-                        session,
-                    )?;
-                    if metadata_only(&plan)? && may_prune(&plan)? {
-                        pruning.push(plan);
+                    // A member's statistics proof, and the proof its indexes give, if any.
+                    let proofs = member
+                        .falsify(session)?
+                        .map(|proof| (proof, false))
+                        .into_iter()
+                        .chain(
+                            member
+                                .dtype()
+                                .is_boolean()
+                                .then(|| (refute(member.clone()), true)),
+                        );
+                    for (proof, indexed) in proofs {
+                        let plan = optimize_pruning(
+                            plan_row_idx_expression(proof, root.clone(), session)?,
+                            session,
+                        )?;
+                        if metadata_only(&plan)?
+                            && may_prune(&plan)?
+                            && (!indexed || reads_index(&plan)?)
+                        {
+                            pruning.push(plan);
+                        }
                     }
                 }
                 Ok(Conjunct {
@@ -274,6 +289,9 @@ pub(super) fn metadata_only(plan: &PlanRef) -> VortexResult<bool> {
     if plan
         .as_opt::<Zoned>()
         .is_some_and(|zoned| zoned.is_pruning())
+        || plan
+            .as_opt::<Indexed>()
+            .is_some_and(|indexed| indexed.is_pruning())
     {
         return Ok(true);
     }
@@ -291,6 +309,22 @@ pub(super) fn metadata_only(plan: &PlanRef) -> VortexResult<bool> {
         }
     }
     Ok(true)
+}
+
+/// Whether `plan` answers a pruning proof from an index, which only an indexed plan can do.
+fn reads_index(plan: &PlanRef) -> VortexResult<bool> {
+    if plan
+        .as_opt::<Indexed>()
+        .is_some_and(|indexed| indexed.is_pruning())
+    {
+        return Ok(true);
+    }
+    for child in plan.children() {
+        if reads_index(child?)? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 /// Whether `expression` reads the [`RowCount`] placeholder.

@@ -83,6 +83,7 @@
 //! a worked example, a minimal equality index over any column.
 
 pub mod index;
+mod plan;
 mod plugin;
 pub(crate) mod reader;
 pub mod session;
@@ -98,6 +99,7 @@ use vortex_error::VortexResult;
 use vortex_error::vortex_bail;
 use vortex_error::vortex_ensure;
 use vortex_error::vortex_panic;
+use vortex_scan::plan::PlanRef;
 use vortex_session::VortexSession;
 use vortex_session::registry::CachedId;
 
@@ -379,6 +381,12 @@ impl VTable for Indexed {
             session.clone(),
             ctx.clone(),
         )?))
+    }
+
+    /// Plans the data alongside every index the session can read, so a filter's conjuncts can
+    /// be pruned or answered by the indexes that claim them, as [`IndexedReader`] does.
+    fn new_plan(layout: &Layout<Self>) -> VortexResult<PlanRef> {
+        plan::new_plan(layout)
     }
 }
 

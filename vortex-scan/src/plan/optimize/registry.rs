@@ -9,6 +9,7 @@ use vortex_session::VortexSession;
 use super::rules::*;
 use crate::plan::Concat;
 use crate::plan::Eval;
+use crate::plan::Indexed;
 use crate::plan::Pack;
 use crate::plan::PlanRef;
 use crate::plan::Take;
@@ -17,9 +18,11 @@ use crate::plan::builtins::EvalEvalRule;
 use crate::plan::builtins::EvalIdentityRule;
 use crate::plan::builtins::EvalPackRule;
 use crate::plan::builtins::ExpressionConcatRule;
+use crate::plan::builtins::ExpressionIndexedRule;
 use crate::plan::builtins::ExpressionPackRule;
 use crate::plan::builtins::ExpressionTakeRule;
 use crate::plan::builtins::ExpressionZonedRule;
+use crate::plan::builtins::IndexedDataRule;
 use crate::plan::builtins::ZonedDataRule;
 
 /// Whether the optimizer must preserve exact values or only true pruning proofs.
@@ -38,10 +41,14 @@ static EVAL_IDENTITY_RULE: PlanReduceRuleAdapter<Eval, EvalIdentityRule> =
 static ZONED_DATA_RULE: PlanReduceRuleAdapter<Zoned, ZonedDataRule> =
     PlanReduceRuleAdapter::new(ZonedDataRule);
 
+static INDEXED_DATA_RULE: PlanReduceRuleAdapter<Indexed, IndexedDataRule> =
+    PlanReduceRuleAdapter::new(IndexedDataRule);
+
 static PLAN_RULES: PlanRuleSet = PlanRuleSet::new(&[
     &EVAL_IDENTITY_RULE,
     &PlanReduceRuleAdapter::new(EvalPackRule),
     &ZONED_DATA_RULE,
+    &INDEXED_DATA_RULE,
 ]);
 
 static EXPRESSION_CONCAT_RULE: PlanParentReduceRuleAdapter<Concat, ExpressionConcatRule> =
@@ -54,6 +61,8 @@ static PRUNING_EXPRESSION_PACK_RULE: PlanParentReduceRuleAdapter<Pack, Expressio
     PlanParentReduceRuleAdapter::new(ExpressionPackRule::Pruning);
 static EXPRESSION_ZONED_RULE: PlanParentReduceRuleAdapter<Zoned, ExpressionZonedRule> =
     PlanParentReduceRuleAdapter::new(ExpressionZonedRule);
+static EXPRESSION_INDEXED_RULE: PlanParentReduceRuleAdapter<Indexed, ExpressionIndexedRule> =
+    PlanParentReduceRuleAdapter::new(ExpressionIndexedRule);
 
 static PARENT_RULES: PlanParentRuleSet = PlanParentRuleSet::new(&[
     &PlanParentReduceRuleAdapter::new(EvalEvalRule),
@@ -61,6 +70,7 @@ static PARENT_RULES: PlanParentRuleSet = PlanParentRuleSet::new(&[
     &EXPRESSION_TAKE_RULE,
     &EXPRESSION_PACK_RULE,
     &EXPRESSION_ZONED_RULE,
+    &EXPRESSION_INDEXED_RULE,
 ]);
 
 static PRUNING_PARENT_RULES: PlanParentRuleSet = PlanParentRuleSet::new(&[
@@ -69,6 +79,7 @@ static PRUNING_PARENT_RULES: PlanParentRuleSet = PlanParentRuleSet::new(&[
     &EXPRESSION_TAKE_RULE,
     &PRUNING_EXPRESSION_PACK_RULE,
     &EXPRESSION_ZONED_RULE,
+    &EXPRESSION_INDEXED_RULE,
 ]);
 
 /// Attempts a static rewrite for `plan`.

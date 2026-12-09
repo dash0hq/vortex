@@ -20,6 +20,10 @@ use vortex_mask::Mask;
 use vortex_session::VortexSession;
 use vortex_session::registry::Id;
 
+use vortex_scan::plan::PlanIndex;
+
+use crate::layouts::indexed::plan::PlanIndexArgs;
+use crate::layouts::indexed::plan::plan_index;
 use crate::layouts::indexed::reader::OpenArgs;
 use crate::layouts::indexed::reader::OpenIndex;
 use crate::layouts::indexed::reader::open_index;
@@ -182,6 +186,15 @@ impl IndexVTableRef {
     ) -> VortexResult<Option<Arc<dyn OpenIndex>>> {
         Arc::clone(&self.0).open_reader(args)
     }
+
+    /// Parse a spec's options once for a scan plan, or `None` if its stored dtype is not what
+    /// the kind now declares.
+    pub(crate) fn plan_index(
+        &self,
+        args: PlanIndexArgs<'_>,
+    ) -> VortexResult<Option<Arc<dyn PlanIndex>>> {
+        Arc::clone(&self.0).plan_index(args)
+    }
 }
 
 impl Debug for IndexVTableRef {
@@ -203,6 +216,11 @@ pub(crate) trait DynIndexVTable: 'static + Send + Sync + Debug {
 
     fn open_reader(self: Arc<Self>, args: OpenArgs<'_>)
     -> VortexResult<Option<Arc<dyn OpenIndex>>>;
+
+    fn plan_index(
+        self: Arc<Self>,
+        args: PlanIndexArgs<'_>,
+    ) -> VortexResult<Option<Arc<dyn PlanIndex>>>;
 }
 
 impl<V: IndexVTable> DynIndexVTable for V {
@@ -223,6 +241,13 @@ impl<V: IndexVTable> DynIndexVTable for V {
         args: OpenArgs<'_>,
     ) -> VortexResult<Option<Arc<dyn OpenIndex>>> {
         open_index(self, args)
+    }
+
+    fn plan_index(
+        self: Arc<Self>,
+        args: PlanIndexArgs<'_>,
+    ) -> VortexResult<Option<Arc<dyn PlanIndex>>> {
+        plan_index(self, args)
     }
 }
 
