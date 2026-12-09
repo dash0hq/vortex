@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright the Vortex contributors
 
-//! Collecting an inlet whole before producing one batch from it.
+//! Collecting inlets whole before producing one batch from them.
 
 use vortex_array::ArrayRef;
 use vortex_array::dtype::DType;
@@ -16,22 +16,33 @@ use crate::execution::operator::SourceBlocked;
 use crate::execution::operator::SourceReady;
 use crate::execution::operator::Step;
 
-type Finish = Box<dyn FnOnce(ArrayRef, &mut Cx<'_>) -> VortexResult<ArrayRef> + Send>;
+type Finish = Box<dyn FnOnce(Vec<ArrayRef>, &mut Cx<'_>) -> VortexResult<ArrayRef> + Send>;
 
-/// Joins the whole of its one inlet, of `dtype`, once it has closed, and emits what `finish`
-/// makes of it. Its inlet should be unbounded.
+/// Joins the whole of each of its inlets, inlet `i` of `dtypes[i]`, once they have all closed,
+/// and emits what `finish` makes of them. Its inlets should be unbounded.
 pub(crate) struct WholeSource {
-    dtype: DType,
+    dtypes: Vec<DType>,
     finish: Option<Finish>,
 }
 
 impl WholeSource {
+    /// Joins its one inlet, of `dtype`.
     pub(crate) fn new(
         dtype: DType,
         finish: impl FnOnce(ArrayRef, &mut Cx<'_>) -> VortexResult<ArrayRef> + Send + 'static,
     ) -> Self {
+        Self::new_many(vec![dtype], move |mut wholes, cx| {
+            finish(wholes.remove(0), cx)
+        })
+    }
+
+    /// Joins one inlet per entry of `dtypes`.
+    pub(crate) fn new_many(
+        dtypes: Vec<DType>,
+        finish: impl FnOnce(Vec<ArrayRef>, &mut Cx<'_>) -> VortexResult<ArrayRef> + Send + 'static,
+    ) -> Self {
         Self {
-            dtype,
+            dtypes,
             finish: Some(Box::new(finish)),
         }
     }
@@ -39,11 +50,12 @@ impl WholeSource {
 
 impl Source for WholeSource {
     fn ready(&mut self, cx: &mut Cx<'_>) -> VortexResult<SourceReady> {
-        Ok(if self.finish.is_some() && !cx.inlet(0).closed() {
-            SourceReady::Blocked(SourceBlocked::Inlet(0))
-        } else {
-            SourceReady::Ready
-        })
+        if self.finish.is_some()
+            && let Some(open) = (0..self.dtypes.len()).find(|&index| !cx.inlet(index).closed())
+        {
+            return Ok(SourceReady::Blocked(SourceBlocked::Inlet(open)));
+        }
+        Ok(SourceReady::Ready)
     }
 }
 
@@ -52,7 +64,12 @@ impl Operator for WholeSource {
         let Some(finish) = self.finish.take() else {
             return Ok(Step::End);
         };
-        let whole = join_inlet(cx, 0, &self.dtype)?;
-        Ok(Step::Final(finish(whole, cx)?))
+        let wholes = self
+            .dtypes
+            .iter()
+            .enumerate()
+            .map(|(index, dtype)| join_inlet(cx, index, dtype))
+            .collect::<VortexResult<Vec<_>>>()?;
+        Ok(Step::Final(finish(wholes, cx)?))
     }
 }
