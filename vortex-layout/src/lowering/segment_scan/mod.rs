@@ -105,11 +105,26 @@ impl PlanVTable for SegmentScan {
         } else {
             Some(usize::try_from(rows.start)?..usize::try_from(rows.end)?)
         };
+        // A chunk reading part of a segment keeps the decoded segment for the scan's other
+        // chunks, which would each decode all of it again to slice their rows.
+        let whole = slice.is_some().then(|| plan.clone().into_plan());
+        if let Some(whole) = &whole
+            && let Some(decoded) = compiler.values().get(whole)
+        {
+            return Ok(Some(Chain::new(ScanSource::decoded(
+                plan.clone(),
+                decoded,
+                slice,
+                filter,
+            ))));
+        }
         compiler.register_segment(plan.data().segment_id);
+        let keep = whole.map(|whole| (compiler.values().clone(), whole));
         Ok(Some(Chain::new(ScanSource::new(
             plan.clone(),
             slice,
             filter,
+            keep,
         ))))
     }
 }

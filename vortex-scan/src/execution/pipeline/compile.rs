@@ -125,7 +125,7 @@ impl Compiler<'_> {
     }
 
     /// Whole values kept between the scans of the split compiling.
-    pub(crate) fn values(&self) -> &ValueCache {
+    pub fn values(&self) -> &ValueCache {
         &self.core.values
     }
 

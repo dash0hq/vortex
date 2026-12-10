@@ -23,12 +23,12 @@ pub struct ValueCache(Arc<Mutex<FxHashMap<PlanByPtr, ArrayRef>>>);
 
 impl ValueCache {
     /// The values `plan` produced earlier.
-    pub(crate) fn get(&self, plan: &PlanRef) -> Option<ArrayRef> {
+    pub fn get(&self, plan: &PlanRef) -> Option<ArrayRef> {
         self.0.lock().get(&PlanByPtr(plan.clone())).cloned()
     }
 
     /// Records the values of `plan`, keeping the first when two race.
-    pub(crate) fn insert(&self, plan: &PlanRef, values: ArrayRef) -> ArrayRef {
+    pub fn insert(&self, plan: &PlanRef, values: ArrayRef) -> ArrayRef {
         self.0
             .lock()
             .entry(PlanByPtr(plan.clone()))

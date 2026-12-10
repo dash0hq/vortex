@@ -18,6 +18,8 @@ use vortex_scan::execution::operator::Source;
 use vortex_scan::execution::operator::SourceBlocked;
 use vortex_scan::execution::operator::SourceReady;
 use vortex_scan::execution::operator::Step;
+use vortex_scan::execution::pipeline::ValueCache;
+use vortex_scan::plan::PlanRef;
 use vortex_session::VortexSession;
 
 use super::SegmentScanPlan;
@@ -64,6 +66,10 @@ pub(crate) struct ScanSource {
     filter: Option<Mask>,
     /// The segment to read, until it has been asked for.
     unread: Option<SegmentId>,
+    /// The segment decoded by an earlier chunk, which needs no read.
+    decoded: Option<ArrayRef>,
+    /// Where to keep the decoded segment for later chunks, under its plan.
+    keep: Option<(ValueCache, PlanRef)>,
     /// The segment has been emitted.
     done: bool,
 }
@@ -73,12 +79,33 @@ impl ScanSource {
         plan: SegmentScanPlan,
         slice: Option<Range<usize>>,
         filter: Option<Mask>,
+        keep: Option<(ValueCache, PlanRef)>,
     ) -> Self {
         Self {
             unread: Some(plan.data().segment_id),
             plan,
             slice,
             filter,
+            decoded: None,
+            keep,
+            done: false,
+        }
+    }
+
+    /// Emits the rows of a segment an earlier chunk decoded.
+    pub(crate) fn decoded(
+        plan: SegmentScanPlan,
+        decoded: ArrayRef,
+        slice: Option<Range<usize>>,
+        filter: Option<Mask>,
+    ) -> Self {
+        Self {
+            unread: None,
+            plan,
+            slice,
+            filter,
+            decoded: Some(decoded),
+            keep: None,
             done: false,
         }
     }
@@ -90,7 +117,7 @@ impl Source for ScanSource {
             cx.request_read(segment);
             return Ok(SourceReady::Blocked(SourceBlocked::Io));
         }
-        Ok(if self.done || cx.has_bytes() {
+        Ok(if self.done || self.decoded.is_some() || cx.has_bytes() {
             SourceReady::Ready
         } else {
             SourceReady::Blocked(SourceBlocked::Io)
@@ -103,11 +130,20 @@ impl Operator for ScanSource {
         if self.done {
             return Ok(Step::End);
         }
-        let (_, bytes) = cx
-            .take_segment()
-            .ok_or_else(|| vortex_err!("Segment scan ran without its bytes"))?;
         self.done = true;
-        let array = decode(&self.plan, bytes, cx.session())?;
+        let array = match self.decoded.take() {
+            Some(decoded) => decoded,
+            None => {
+                let (_, bytes) = cx
+                    .take_segment()
+                    .ok_or_else(|| vortex_err!("Segment scan ran without its bytes"))?;
+                let array = decode(&self.plan, bytes, cx.session())?;
+                match self.keep.take() {
+                    Some((values, plan)) => values.insert(&plan, array),
+                    None => array,
+                }
+            }
+        };
         Ok(Step::Final(select(
             array,
             self.slice.as_ref(),
