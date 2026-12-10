@@ -76,6 +76,7 @@ use vortex::session::VortexSession;
 use vortex_arrow::ArrowSessionExt;
 use vortex_utils::aliases::dash_map::DashMap;
 use vortex_utils::aliases::dash_map::Entry;
+use vortex_utils::parallelism::get_available_parallelism;
 
 use crate::VortexAccessPlan;
 use crate::convert::exprs::ExpressionConverter;
@@ -161,6 +162,11 @@ pub(crate) struct VortexOpener {
     /// bounds each file's scan instead.
     pub chunk_budget: ChunkBudget,
 }
+
+/// The most chunks a V2 scan splits a file into to keep cores busy. Every chunk decodes the
+/// segments it overlaps, so on a wide file whose segments span many chunks, more chunks cost more
+/// CPU than the cores they occupy save.
+const MAX_MIN_SCAN_CHUNKS: usize = 8;
 
 /// Identifies a dynamic filter of a scan's predicate by its allocation, which the predicate keeps
 /// alive for as long as the scan.
@@ -300,6 +306,9 @@ impl FileOpener for VortexOpener {
         let has_output_ordering = self.has_output_ordering;
         let scan_concurrency = self.scan_concurrency;
         let chunk_budget = self.chunk_budget.clone();
+        let min_chunks = get_available_parallelism()
+            .unwrap_or(1)
+            .min(MAX_MIN_SCAN_CHUNKS);
         let scan_v2 = self.scan_v2;
         let file_pruning_cache = (scan_v2 && self.table_schema.table_partition_cols().is_empty())
             .then(|| Arc::clone(&self.file_pruning_cache));
@@ -578,7 +587,8 @@ impl FileOpener for VortexOpener {
                     // Dynamic filters are pushed down inexactly: the TopK or join that produces
                     // one applies it again, so the scan may stop evaluating one that rejects
                     // almost nothing.
-                    .with_skip_unselective_dynamic(true);
+                    .with_skip_unselective_dynamic(true)
+                    .with_min_chunks(min_chunks);
                 if let Some(bytes) = byte_range {
                     // Every partition maps the same byte boundary to the same row boundary.
                     let rows = partition_row_range(bytes, file.object_meta.size, vxf.row_count());

@@ -82,6 +82,7 @@ pub struct ScanBuilder {
     selection: Selection,
     row_offset: u64,
     skip_unselective_dynamic: bool,
+    min_chunks: usize,
 }
 
 impl ScanBuilder {
@@ -96,6 +97,7 @@ impl ScanBuilder {
             selection: Selection::default(),
             row_offset: 0,
             skip_unselective_dynamic: false,
+            min_chunks: 1,
         }
     }
 
@@ -133,6 +135,13 @@ impl ScanBuilder {
         self
     }
 
+    /// Splits the scan's rows into at least `chunks` chunks when it has enough row blocks, so a
+    /// driver can run that many at once. Defaults to one.
+    pub fn with_min_chunks(mut self, chunks: usize) -> Self {
+        self.min_chunks = chunks;
+        self
+    }
+
     /// Restricts scanning to a contiguous file-local row range.
     pub fn with_row_range(mut self, row_range: Range<u64>) -> Self {
         self.row_range = Some(row_range);
@@ -167,7 +176,8 @@ impl ScanBuilder {
             .with_some_filter(self.filter)
             .with_selection(self.selection)
             .with_row_offset(self.row_offset)
-            .with_skip_unselective_dynamic(self.skip_unselective_dynamic);
+            .with_skip_unselective_dynamic(self.skip_unselective_dynamic)
+            .with_min_chunks(self.min_chunks);
         if let Some(rows) = self.row_range {
             builder = builder.with_row_range(rows);
         }

@@ -44,6 +44,7 @@ pub struct ScanBuilder {
     selection: Selection,
     row_offset: u64,
     skip_unselective_dynamic: bool,
+    min_chunks: usize,
 }
 
 impl ScanBuilder {
@@ -59,6 +60,7 @@ impl ScanBuilder {
             selection: Selection::default(),
             row_offset: 0,
             skip_unselective_dynamic: false,
+            min_chunks: 1,
         }
     }
 
@@ -93,6 +95,14 @@ impl ScanBuilder {
     /// TopK and hash-join dynamic filters. Off by default.
     pub fn with_skip_unselective_dynamic(mut self, skip: bool) -> Self {
         self.skip_unselective_dynamic = skip;
+        self
+    }
+
+    /// Splits the scan's rows into at least `chunks` chunks when it has enough row blocks, so a
+    /// driver can run that many chunks at once. A file with fewer rows than its chunk size
+    /// otherwise runs as one or two chunks on as many cores. Defaults to one.
+    pub fn with_min_chunks(mut self, chunks: usize) -> Self {
+        self.min_chunks = chunks.max(1);
         self
     }
 
@@ -162,10 +172,12 @@ impl ScanBuilder {
         } else {
             MAX_ROWS_PER_CHUNK
         };
+        let rows = self.row_range.unwrap_or(0..row_count);
+        let chunk_rows = chunk_rows.min(spread_rows_per_chunk(&rows, self.min_chunks));
         let values = cache.values();
         Ok(PreparedScan {
             session: self.session,
-            rows: self.row_range.unwrap_or(0..row_count),
+            rows,
             selection: self.selection,
             segments: cache.retaining(file.segments),
             cache,
@@ -179,6 +191,16 @@ impl ScanBuilder {
             skip_unselective_dynamic: self.skip_unselective_dynamic,
         })
     }
+}
+
+/// The whole row blocks per chunk that split `rows` into at least `chunks` chunks.
+fn spread_rows_per_chunk(rows: &Range<u64>, chunks: usize) -> usize {
+    let per_chunk = (rows.end - rows.start).div_ceil(chunks as u64);
+    usize::try_from(per_chunk)
+        .ok()
+        .and_then(|rows| rows.checked_next_multiple_of(ROW_BLOCK_SIZE))
+        .unwrap_or(usize::MAX)
+        .max(ROW_BLOCK_SIZE)
 }
 
 pub(crate) fn filtered_rows_per_chunk(

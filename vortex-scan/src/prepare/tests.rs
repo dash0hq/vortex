@@ -204,3 +204,50 @@ fn unfiltered_chunk_rows_scales_only_for_identity_projection() -> VortexResult<(
     assert_eq!(projected.chunk_rows, MAX_ROWS_PER_CHUNK);
     Ok(())
 }
+
+#[test]
+fn min_chunks_splits_a_file_smaller_than_one_chunk() -> VortexResult<()> {
+    let dtype = DType::struct_(
+        [(
+            "ints",
+            DType::Primitive(PType::I32, Nullability::NonNullable),
+        )],
+        Nullability::NonNullable,
+    );
+    let root_plan = crate::test::struct_plan(
+        100_000,
+        dtype.clone(),
+        vec![crate::test::flat(
+            100_000,
+            DType::Primitive(PType::I32, Nullability::NonNullable),
+            0,
+        )],
+    );
+    let locations: Arc<[SegmentLocation]> = Arc::from([SegmentLocation {
+        offset: 0,
+        length: 400_000,
+        alignment: Alignment::none(),
+    }]);
+    let make_input = || ScanInput {
+        dtype: dtype.clone(),
+        root: LazyPlanRef::ready(root_plan.clone()),
+        locations: Arc::clone(&locations),
+        segments: Arc::new(NoSegments),
+        cache: None,
+    };
+    let filter = || gt(get_item("ints", root()), lit(0i32)).bind(&dtype);
+
+    let whole = ScanBuilder::new(SESSION.clone(), make_input())
+        .with_some_filter(Some(filter()?))
+        .prepare()?;
+    assert!(whole.chunk_rows >= 100_000);
+
+    let spread = ScanBuilder::new(SESSION.clone(), make_input())
+        .with_some_filter(Some(filter()?))
+        .with_min_chunks(4)
+        .prepare()?;
+    // 100_000 rows over four chunks of whole 8_192-row blocks.
+    assert_eq!(spread.chunk_rows, 32_768);
+    assert_eq!(100_000usize.div_ceil(spread.chunk_rows), 4);
+    Ok(())
+}
