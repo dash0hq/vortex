@@ -1650,9 +1650,11 @@ mod v2 {
             rows: Range<u64>,
             filter: Option<Expression>,
         ) -> VortexResult<(Vec<Vec<Option<String>>>, Vec<bool>)> {
-            let counting = Arc::new(PolledSegments {
+            // Counts every requested segment, announced or fetched: a source that coalesces
+            // reads a registered segment along with a nearby fetch.
+            let counting = Arc::new(CountingSegments {
                 inner: segments,
-                polled: Arc::default(),
+                requested: Mutex::new(Vec::new()),
             });
             let filter = filter
                 .map(|filter| filter.bind(layout.dtype()))
@@ -1687,31 +1689,12 @@ mod v2 {
                     values.push(fields);
                 }
             }
-            let requested = counting.polled.lock().clone();
+            let requested = counting.requested.lock().clone();
             let read = field_segments(layout)?
                 .iter()
                 .map(|ids| ids.iter().any(|id| requested.contains(id)))
                 .collect();
             Ok((values, read))
-        }
-
-        /// Records a segment once its read is polled, so an announcement that only lets a
-        /// nearby read coalesce with it is not counted as a read.
-        struct PolledSegments {
-            inner: Arc<TestSegments>,
-            polled: Arc<Mutex<Vec<SegmentId>>>,
-        }
-
-        impl SegmentSource for PolledSegments {
-            fn request(&self, id: SegmentId) -> SegmentFuture {
-                let polled = Arc::clone(&self.polled);
-                let read = self.inner.request(id);
-                async move {
-                    polled.lock().push(id);
-                    read.await
-                }
-                .boxed()
-            }
         }
 
         fn expected(rows: impl IntoIterator<Item = usize>) -> Vec<Vec<Option<String>>> {

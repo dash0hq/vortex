@@ -342,7 +342,7 @@ fn reads_row_count(expression: &BoundExpression) -> bool {
 ///
 /// The first compute starts the reads of every conjunct's segments for the selected rows and
 /// announces the projection's, so the conjuncts run back to back and the projection's reads
-/// coalesce with them.
+/// coalesce with them. A projection an index narrows is not announced.
 pub(super) struct FilterPlanner {
     scan: Arc<PreparedScan>,
     selected: Option<SelectedRows>,
@@ -532,12 +532,19 @@ impl Planner for FilterPlanner {
                 rows.clone(),
                 &selected.mask,
             )?;
-            let projection = segments_read(
-                session,
-                std::iter::once(&self.scan.projection),
-                rows,
-                &selected.mask,
-            )?;
+            // Announced segments coalesce into nearby reads, and a projection an index narrows by
+            // the rows the filter keeps would announce every field of the rows it has not
+            // filtered yet. Such a scan gives up coalescing its projection with its predicates.
+            let projection = if self.scan.probes.is_empty() {
+                segments_read(
+                    session,
+                    std::iter::once(&self.scan.projection),
+                    rows,
+                    &selected.mask,
+                )?
+            } else {
+                Vec::new()
+            };
             let mut batch = Vec::new();
             let mut seen = FxHashSet::default();
             hint(
