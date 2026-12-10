@@ -59,6 +59,17 @@ impl SegmentSink for TestSegments {
     }
 }
 
+impl TestSegments {
+    /// Returns each segment's length in bytes, by segment id.
+    pub fn lengths(&self) -> Vec<u32> {
+        self.segments
+            .lock()
+            .iter()
+            .map(|segment| u32::try_from(segment.len()).vortex_expect("segment fits u32"))
+            .collect()
+    }
+}
+
 /// A [`SegmentSource`] that records the segments requested from an inner source, and those whose
 /// reads were polled.
 ///

@@ -599,26 +599,38 @@ impl IndexedPlan {
 /// The plans that load what the narrowing indexed plans in `projection` need, each over the
 /// rows of `projection`, for a scan to run with its pruning plans before it compiles any
 /// projection. Indexed plans over another row domain, such as one chunk of a concatenation, are
-/// not probed, so they read every field.
-pub(crate) fn probe_plans(projection: &PlanRef) -> VortexResult<Vec<PlanRef>> {
-    fn walk(plan: &PlanRef, row_count: u64, probes: &mut Vec<PlanRef>) -> VortexResult<()> {
+/// not probed, so they read every field. `worth` gets each narrowing plan's data and its probe,
+/// and an indexed plan whose probe it rejects is not probed either.
+pub(crate) fn probe_plans(
+    projection: &PlanRef,
+    worth: &dyn Fn(&PlanRef, &PlanRef) -> VortexResult<bool>,
+) -> VortexResult<Vec<PlanRef>> {
+    fn walk(
+        plan: &PlanRef,
+        row_count: u64,
+        worth: &dyn Fn(&PlanRef, &PlanRef) -> VortexResult<bool>,
+        probes: &mut Vec<PlanRef>,
+    ) -> VortexResult<()> {
         if let Some(indexed) = plan.as_opt::<Indexed>()
             && indexed.narrows()
         {
             let dtype = DType::Bool(Nullability::NonNullable);
-            probes.push(indexed.with_mode(dtype, None, Mode::Probe).into_plan());
+            let probe = indexed.with_mode(dtype, None, Mode::Probe).into_plan();
+            if worth(&indexed.slot_required(DATA)?, &probe)? {
+                probes.push(probe);
+            }
             return Ok(());
         }
         for child in plan.children() {
             let child = child?;
             if child.row_count() == row_count {
-                walk(child, row_count, probes)?;
+                walk(child, row_count, worth, probes)?;
             }
         }
         Ok(())
     }
     let mut probes = Vec::new();
-    walk(projection, projection.row_count(), &mut probes)?;
+    walk(projection, projection.row_count(), worth, &mut probes)?;
     Ok(probes)
 }
 

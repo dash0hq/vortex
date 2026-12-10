@@ -1211,7 +1211,12 @@ mod v2 {
         kept: Option<Mask>,
     }
 
-    fn scan_file(segments: Arc<dyn SegmentSource>, layout: &LayoutRef) -> VortexResult<ScanFile> {
+    /// A [`ScanFile`] whose locations carry `lengths`, by segment id, and are empty past them.
+    fn scan_file(
+        segments: Arc<dyn SegmentSource>,
+        layout: &LayoutRef,
+        lengths: &[u32],
+    ) -> VortexResult<ScanFile> {
         let mut count = 0;
         for layout in layout.depth_first_traversal() {
             for id in layout?.segment_ids() {
@@ -1220,10 +1225,10 @@ mod v2 {
         }
         Ok(ScanFile {
             layout: Arc::clone(layout),
-            locations: (0..count as u64)
-                .map(|offset| SegmentLocation {
-                    offset,
-                    length: 0,
+            locations: (0..count)
+                .map(|id| SegmentLocation {
+                    offset: id as u64,
+                    length: lengths.get(id).copied().unwrap_or(0),
                     alignment: Alignment::none(),
                 })
                 .collect(),
@@ -1239,7 +1244,7 @@ mod v2 {
         filter: &Expression,
     ) -> VortexResult<Arc<PreparedScan>> {
         Ok(Arc::new(
-            V2ScanBuilder::new(session.clone(), scan_file(segments, layout)?)
+            V2ScanBuilder::new(session.clone(), scan_file(segments, layout, &[])?)
                 .with_some_filter(Some(filter.bind(layout.dtype())?))
                 .prepare()?,
         ))
@@ -1662,7 +1667,11 @@ mod v2 {
             let scan = Arc::new(
                 V2ScanBuilder::new(
                     session.clone(),
-                    scan_file(Arc::clone(&counting) as _, layout)?,
+                    scan_file(
+                        Arc::clone(&counting) as _,
+                        layout,
+                        &counting.inner.lengths(),
+                    )?,
                 )
                 .with_row_range(rows)
                 .with_some_filter(filter)
@@ -1728,13 +1737,15 @@ mod v2 {
             Ok(())
         }
 
-        /// A kind without a projection, one answering "no claim", a declined partition and a kind
-        /// the session does not know all read every field.
+        /// A kind without a projection, one answering "no claim", a declined partition, a kind
+        /// the session does not know and an index too large to be worth loading all read every
+        /// field.
         #[rstest]
         #[case::default(Projects::Default, None, false)]
         #[case::no_claim(Projects::NoClaim, None, false)]
         #[case::declined(Projects::Narrow, Some(5), false)]
         #[case::unknown_kind(Projects::Narrow, None, true)]
+        #[case::index_larger_than_its_data(Projects::Bloated, None, false)]
         #[tokio::test]
         async fn reads_every_field_without_a_claim(
             #[case] projects: Projects,
@@ -2406,7 +2417,12 @@ mod field_presence {
         NoClaim,
         /// Answers with the fields the selected rows hold.
         Narrow,
+        /// Narrows like `Narrow`, from an index padded to far more bytes than its data.
+        Bloated,
     }
+
+    /// The `u64`s padding each partition of a [`Projects::Bloated`] index.
+    const PADDING: usize = 4096;
 
     #[derive(Debug)]
     pub struct FieldPresenceIndex {
@@ -2475,6 +2491,12 @@ mod field_presence {
             _options: &(),
             _ctx: &mut ExecutionCtx,
         ) -> VortexResult<ArrayRef> {
+            if matches!(self.projects, Projects::Bloated) {
+                let padded = std::iter::once(chunk.len() as u64)
+                    .chain(chunk.iter().copied())
+                    .chain((0..PADDING as u64).map(|i| i.wrapping_mul(0x9E37_79B9_7F4A_7C15)));
+                return Ok(PrimitiveArray::from_iter(padded).into_array());
+            }
             Ok(PrimitiveArray::from_iter(chunk.iter().copied()).into_array())
         }
 
@@ -2484,10 +2506,13 @@ mod field_presence {
             _options: &(),
             ctx: &mut ExecutionCtx,
         ) -> VortexResult<Vec<u64>> {
-            Ok(chunk
-                .execute::<PrimitiveArray>(ctx)?
-                .as_slice::<u64>()
-                .to_vec())
+            let values = chunk.execute::<PrimitiveArray>(ctx)?;
+            let values = values.as_slice::<u64>();
+            if matches!(self.projects, Projects::Bloated) {
+                let len = usize::try_from(values[0])?;
+                return Ok(values[1..=len].to_vec());
+            }
+            Ok(values.to_vec())
         }
 
         fn resolve(
@@ -2513,7 +2538,7 @@ mod field_presence {
             _options: &(),
             _ctx: &mut ExecutionCtx,
         ) -> VortexResult<Option<BitBuffer>> {
-            if !matches!(self.projects, Projects::Narrow) {
+            if !matches!(self.projects, Projects::Narrow | Projects::Bloated) {
                 return Ok(None);
             }
             let held = chunks

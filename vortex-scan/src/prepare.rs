@@ -9,6 +9,7 @@ use std::sync::Arc;
 use vortex_array::dtype::DType;
 use vortex_array::expr::BoundExpression;
 use vortex_error::VortexResult;
+use vortex_mask::Mask;
 use vortex_session::VortexSession;
 
 use crate::analysis::referenced_field_paths;
@@ -23,7 +24,9 @@ use crate::execution::ROW_BLOCK_SIZE;
 pub use crate::execution::SegmentLocation;
 pub use crate::execution::cache::ScanCache;
 pub use crate::execution::cache::WeakScanCache;
+use crate::execution::pipeline::Scan;
 use crate::execution::rows_per_chunk;
+use crate::plan::PlanRef;
 use crate::plan::builtins::indexed::probe_plans;
 use crate::plan::optimize;
 use crate::plan::plan_row_idx_expression;
@@ -164,7 +167,18 @@ impl ScanBuilder {
                 &self.session,
             )
         })?;
-        let probes = probe_plans(&projection)?;
+        let probes = probe_plans(&projection, &|data, probe| {
+            let bytes = |plan: &PlanRef| -> VortexResult<u64> {
+                let rows = 0..plan.row_count();
+                let mask = Mask::new_true(usize::try_from(plan.row_count())?);
+                Ok(Scan::segments(&self.session, plan, rows, &mask)?
+                    .iter()
+                    .filter_map(|id| file.locations.get(**id as usize))
+                    .map(|location| u64::from(location.length))
+                    .sum())
+            };
+            Ok(bytes(probe)?.saturating_mul(INDEX_DATA_RATIO) <= bytes(data)?)
+        })?;
         let chunk_rows = if let Some(rows) = filtered_chunk_rows {
             rows
         } else if identity {
@@ -192,6 +206,11 @@ impl ScanBuilder {
         })
     }
 }
+
+/// A projecting index is loaded only when the data it narrows is at least this many times its
+/// size. Narrowing skips only the fields no selected row holds, so an index nearly as large as its
+/// data costs more than it can save.
+const INDEX_DATA_RATIO: u64 = 2;
 
 /// The whole row blocks per chunk that split `rows` into at least `chunks` chunks.
 fn spread_rows_per_chunk(rows: &Range<u64>, chunks: usize) -> usize {
