@@ -426,7 +426,7 @@ impl VortexWriteOptions {
         let mut write = Cursor::new(self.backpressure.track_output(write));
         write.write_all(ByteBuffer::copy_from(MAGIC_BYTES)).await?;
 
-        // Create a channel to send buffers from the segment sink to the output stream.
+        // Queue one whole segment so the layout task need not yield between its buffers.
         let (send, recv_stream) = bounded(1);
 
         let segments = Arc::new(BufferedSegmentSink::new(
@@ -452,12 +452,13 @@ impl VortexWriteOptions {
             Ok::<_, VortexError>((layout, segments.segment_specs()))
         });
 
-        // Flush buffers as they arrive
         pin_mut!(recv_stream);
         while let Some(segment_buffer) = recv_stream.next().await {
-            let (buffer, reservation) = segment_buffer.into_parts();
-            if !buffer.is_empty() {
-                write.write_all(buffer).await?;
+            let (buffers, reservation) = segment_buffer.into_parts();
+            for buffer in buffers {
+                if !buffer.is_empty() {
+                    write.write_all(buffer).await?;
+                }
             }
 
             // The bytes are in the bytes written now, so they stop counting as buffered.

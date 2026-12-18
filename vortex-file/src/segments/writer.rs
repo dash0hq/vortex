@@ -20,20 +20,15 @@ use vortex_layout::sequence::SequenceId;
 
 use crate::footer::SegmentSpec;
 
-/// A buffer of a segment on its way to the file.
-///
-/// The last buffer of each segment carries the reservation that counts the segment as buffered.
-/// The writer drops it after it writes the buffer, so the bytes of a segment are always in the
-/// buffered bytes or in the bytes written.
+/// Keep the segment reserved until the writer has written its last buffer.
 pub struct SegmentBuffer {
-    buffer: ByteBuffer,
-    reservation: Option<BackpressureReservation>,
+    buffers: Vec<ByteBuffer>,
+    reservation: BackpressureReservation,
 }
 
 impl SegmentBuffer {
-    /// Returns the buffer and the reservation to drop after the buffer is written.
-    pub fn into_parts(self) -> (ByteBuffer, Option<BackpressureReservation>) {
-        (self.buffer, self.reservation)
+    pub fn into_parts(self) -> (Vec<ByteBuffer>, BackpressureReservation) {
+        (self.buffers, self.reservation)
     }
 }
 
@@ -120,25 +115,14 @@ impl SegmentSink for BufferedSegmentSink {
         };
 
         let buffers: Vec<ByteBuffer> = padding_buffer.into_iter().chain(buffers).collect();
-        let last = buffers.len().saturating_sub(1);
-        let mut reservation = Some(reservation);
-
-        // A failed send drops the buffer with its reservation.
-        for (index, buffer) in buffers.into_iter().enumerate() {
-            let reservation = if index == last {
-                reservation.take()
-            } else {
-                None
-            };
-            drop(
-                self.buffers
-                    .send(SegmentBuffer {
-                        buffer,
-                        reservation,
-                    })
-                    .await,
-            );
-        }
+        drop(
+            self.buffers
+                .send(SegmentBuffer {
+                    buffers,
+                    reservation,
+                })
+                .await,
+        );
 
         Ok(segment_id)
     }
@@ -160,6 +144,20 @@ mod tests {
     use super::BufferedSegmentSink;
 
     #[tokio::test]
+    async fn one_send_per_segment() -> VortexResult<()> {
+        let (send, recv) = bounded(4);
+        let sink = BufferedSegmentSink::new(send, 0, Backpressure::new());
+        let mut sequence = SequenceId::root();
+        sink.write(
+            sequence.advance(),
+            vec![ByteBuffer::zeroed(8), ByteBuffer::zeroed(16)],
+        )
+        .await?;
+        assert_eq!(recv.len(), 1);
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn segments_count_as_buffered_until_written() -> VortexResult<()> {
         let tracker = Backpressure::new();
         let (send, recv) = bounded(4);
@@ -179,12 +177,12 @@ mod tests {
         write.await?;
         assert_eq!(tracker.buffered_bytes(), 24);
 
-        let (buffer, reservation) = recv
+        let (buffers, reservation) = recv
             .recv()
             .await
             .map_err(|e| vortex_err!("The sink sent no segment: {e}"))?
             .into_parts();
-        assert_eq!(buffer.len(), 24);
+        assert_eq!(buffers[0].len(), 24);
         assert_eq!(tracker.buffered_bytes(), 24);
 
         drop(reservation);
